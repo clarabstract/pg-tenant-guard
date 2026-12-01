@@ -1,0 +1,90 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import type { Sql } from 'postgres';
+import { tenantTransaction, InvalidTenantScopeError, SETTINGS } from '../../src/index.ts';
+
+const T = '0195d6f2-7c1a-7b3e-9a4f-1c2d3e4f5a6b';
+const U = '0195d6f2-7c1a-7b3e-9a4f-aaaaaaaaaaaa';
+
+/** A stand-in for postgres.js that records what would be sent. */
+function fakeSql() {
+  const calls: { mode: string; queries: { text: string; values: unknown[] }[] }[] = [];
+  const sql = {
+    async begin(mode: string, fn: (tx: unknown) => Promise<unknown>) {
+      const call = { mode, queries: [] as { text: string; values: unknown[] }[] };
+      calls.push(call);
+      const tx = (strings: TemplateStringsArray, ...values: unknown[]) => {
+        call.queries.push({ text: strings.join('$'), values });
+        return Promise.resolve([]);
+      };
+      return fn(tx);
+    },
+  };
+  return { sql: sql as unknown as Sql, calls };
+}
+
+describe('tenantTransaction, without a database', () => {
+  it('sets all three settings, transaction-local, before the work runs', async () => {
+    const { sql, calls } = fakeSql();
+    let ranAfter = -1;
+    await tenantTransaction(sql, { tenantId: T, userId: U, roles: ['CHAT', 'ADMIN'] }, async () => {
+      ranAfter = calls[0]!.queries.length;
+      return null;
+    });
+    assert.equal(calls.length, 1);
+    const [setup] = calls[0]!.queries;
+    assert.ok(setup);
+    assert.equal(ranAfter, 1, 'the settings query is sent before the work');
+    assert.deepEqual(setup.values, [SETTINGS.tenantId, T, SETTINGS.userId, U, SETTINGS.roles, 'CHAT,ADMIN']);
+    assert.equal(setup.text.match(/set_config\(\$, \$, true\)/g)?.length, 3, 'every set_config is local to the transaction');
+  });
+
+  it('opens a read-write transaction by default and a read-only one on request', async () => {
+    const { sql, calls } = fakeSql();
+    await tenantTransaction(sql, { tenantId: T, userId: U, roles: [] }, async () => null);
+    await tenantTransaction(sql, { tenantId: T, userId: U, roles: [], readOnly: true }, async () => null);
+    assert.deepEqual(calls.map((c) => c.mode), ['read write', 'read only']);
+  });
+
+  it('sends an empty roles setting when the caller has no roles, rather than leaving it unset', async () => {
+    const { sql, calls } = fakeSql();
+    await tenantTransaction(sql, { tenantId: T, userId: U, roles: [] }, async () => null);
+    assert.equal(calls[0]!.queries[0]!.values[5], '');
+  });
+
+  it('lower-cases UUIDs given in upper case', async () => {
+    const { sql, calls } = fakeSql();
+    await tenantTransaction(sql, { tenantId: T.toUpperCase(), userId: U.toUpperCase(), roles: [] }, async () => null);
+    assert.equal(calls[0]!.queries[0]!.values[1], T);
+    assert.equal(calls[0]!.queries[0]!.values[3], U);
+  });
+
+  it('returns what the work returns', async () => {
+    const { sql } = fakeSql();
+    const out = await tenantTransaction(sql, { tenantId: T, userId: U, roles: [] }, async () => 42);
+    assert.equal(out, 42);
+  });
+
+  const bad: [string, unknown][] = [
+    ['a missing tenant', { userId: U, roles: [] }],
+    ['an empty tenant', { tenantId: '', userId: U, roles: [] }],
+    ['a tenant that is not a UUID', { tenantId: 'household-1', userId: U, roles: [] }],
+    ['a tenant with SQL in it', { tenantId: `${T}' or true --`, userId: U, roles: [] }],
+    ['a missing user', { tenantId: T, roles: [] }],
+    ['a user that is not a UUID', { tenantId: T, userId: '42', roles: [] }],
+    ['roles that are not a list', { tenantId: T, userId: U, roles: 'CHAT' }],
+    ['a role with a comma', { tenantId: T, userId: U, roles: ['CHAT,ADMIN'] }],
+    ['an empty role', { tenantId: T, userId: U, roles: [''] }],
+    ['readOnly that is not a boolean', { tenantId: T, userId: U, roles: [], readOnly: 'yes' }],
+  ];
+  for (const [label, scope] of bad) {
+    it(`refuses ${label} before sending anything`, async () => {
+      const { sql, calls } = fakeSql();
+      await assert.rejects(
+        tenantTransaction(sql, scope as never, async () => null),
+        InvalidTenantScopeError,
+      );
+      assert.equal(calls.length, 0);
+    });
+  }
+});

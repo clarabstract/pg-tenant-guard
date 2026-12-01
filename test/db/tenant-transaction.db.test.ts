@@ -1,0 +1,170 @@
+import { describe, it, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import type { Sql } from 'postgres';
+import { tenantTransaction } from '../../src/index.ts';
+import { createTestDatabase, ROLES, type TestDatabase } from '../support/cluster.ts';
+import { NOTE_TABLE, PRIVATE_NOTE_TABLE, TENANT_A, TENANT_B, USER_1, USER_2 } from '../support/fixtures.ts';
+
+const A = { tenantId: TENANT_A, userId: USER_1, roles: ['MEMBER'] };
+const B = { tenantId: TENANT_B, userId: USER_2, roles: ['MEMBER'] };
+
+async function pgCode(promise: Promise<unknown>): Promise<string | undefined> {
+  try {
+    await promise;
+    return undefined;
+  } catch (error) {
+    return (error as { code?: string }).code ?? String(error);
+  }
+}
+
+describe('tenantTransaction against Postgres', () => {
+  let db: TestDatabase;
+  let sql: Sql;
+  let superuser: Sql;
+
+  before(async () => {
+    db = await createTestDatabase('guard_tx');
+    await db.migrate(NOTE_TABLE + PRIVATE_NOTE_TABLE);
+    sql = db.connect(ROLES.service);
+    superuser = db.connect(ROLES.superuser);
+  });
+  after(async () => {
+    await db.drop();
+  });
+
+  async function reset() {
+    await superuser`truncate note, note_tag, private_note`;
+    await superuser`insert into note (tenant_id, body) values (${TENANT_A}, 'a1'), (${TENANT_A}, 'a2'), (${TENANT_B}, 'b1')`;
+  }
+
+  it('shows each tenant only its own rows, with no tenant condition in the query', async () => {
+    await reset();
+    const a = await tenantTransaction(sql, A, (tx) => tx`select body from note order by body`);
+    const b = await tenantTransaction(sql, B, (tx) => tx`select body from note order by body`);
+    assert.deepEqual(a.map((r) => r.body), ['a1', 'a2']);
+    assert.deepEqual(b.map((r) => r.body), ['b1']);
+  });
+
+  it("returns nothing for another tenant's rows even when the query names that tenant", async () => {
+    await reset();
+    const rows = await tenantTransaction(sql, A, (tx) => tx`select body from note where tenant_id = ${TENANT_B}`);
+    assert.equal(rows.length, 0);
+  });
+
+  it('confines updates and deletes with no tenant condition to the tenant', async () => {
+    await reset();
+    const updated = await tenantTransaction(sql, A, (tx) => tx`update note set body = body || '!'`);
+    const deleted = await tenantTransaction(sql, B, (tx) => tx`delete from note where body like 'a%'`);
+    assert.equal(updated.count, 2);
+    assert.equal(deleted.count, 0);
+    const all = await superuser`select tenant_id, body from note order by body`;
+    assert.deepEqual(all.map((r) => r.body), ['a1!', 'a2!', 'b1']);
+  });
+
+  it("puts a new row in the transaction's tenant when the insert names none", async () => {
+    await reset();
+    await tenantTransaction(sql, B, (tx) => tx`insert into note (body) values ('b2')`);
+    const [row] = await superuser`select tenant_id from note where body = 'b2'`;
+    assert.equal(row?.tenant_id, TENANT_B);
+  });
+
+  it("refuses an insert into another tenant, and a move to another tenant", async () => {
+    await reset();
+    assert.equal(await pgCode(tenantTransaction(sql, A, (tx) => tx`insert into note (tenant_id, body) values (${TENANT_B}, 'sneaky')`)), '42501');
+    assert.equal(await pgCode(tenantTransaction(sql, A, (tx) => tx`update note set tenant_id = ${TENANT_B} where body = 'a1'`)), '42501');
+    const b = await superuser`select body from note where tenant_id = ${TENANT_B}`;
+    assert.deepEqual(b.map((r) => r.body), ['b1']);
+  });
+
+  it("can't link a child row to another tenant's parent", async () => {
+    await reset();
+    const [bNote] = await superuser`select id from note where tenant_id = ${TENANT_B}`;
+    const code = await pgCode(tenantTransaction(sql, A, (tx) => tx`insert into note_tag (note_id, tag) values (${bNote!.id}, 'x')`));
+    assert.equal(code, '23503', 'the composite foreign key finds no parent in tenant A');
+  });
+
+  it('makes every write fail in a read-only transaction, and nothing changes', async () => {
+    await reset();
+    for (const write of [
+      (tx: Sql) => tx`insert into note (body) values ('ro')`,
+      (tx: Sql) => tx`update note set body = 'ro'`,
+      (tx: Sql) => tx`delete from note`,
+    ]) {
+      const code = await pgCode(tenantTransaction(sql, { ...A, readOnly: true }, (tx) => write(tx as unknown as Sql)));
+      assert.equal(code, '25006');
+    }
+    const count = await superuser`select count(*)::int n from note`;
+    assert.equal(count[0]?.n, 3);
+  });
+
+  it('still reads in a read-only transaction', async () => {
+    await reset();
+    const rows = await tenantTransaction(sql, { ...A, readOnly: true }, (tx) => tx`select body from note`);
+    assert.equal(rows.length, 2);
+  });
+
+  it('rolls back every write when the work throws', async () => {
+    await reset();
+    await assert.rejects(
+      tenantTransaction(sql, A, async (tx) => {
+        await tx`insert into note (body) values ('kept?')`;
+        await tx`update note set body = 'changed' where body = 'a1'`;
+        throw new Error('handler failed');
+      }),
+      /handler failed/,
+    );
+    const rows = await superuser`select body from note where tenant_id = ${TENANT_A} order by body`;
+    assert.deepEqual(rows.map((r) => r.body), ['a1', 'a2']);
+  });
+
+  it('lets the database read the tenant, user and roles inside the transaction', async () => {
+    const [row] = await tenantTransaction(sql, { tenantId: TENANT_A, userId: USER_2, roles: ['CHAT', 'SCRIPT'] }, (tx) => tx`
+      select current_setting('app.tenant_id') t, current_setting('app.user_id') u, current_setting('app.roles') r`);
+    assert.deepEqual({ ...row }, { t: TENANT_A, u: USER_2, r: 'CHAT,SCRIPT' });
+  });
+
+  it('carries none of the settings over to the next transaction on the same connection', async () => {
+    await reset();
+    const one = db.connect(ROLES.service, { max: 1 });
+    const pid1 = await tenantTransaction(one, { ...A, roles: ['ADMIN'] }, (tx) => tx`select pg_backend_pid() p`);
+    const [after] = await one`select pg_backend_pid() p,
+      current_setting('app.tenant_id', true) t, current_setting('app.user_id', true) u, current_setting('app.roles', true) r`;
+    assert.equal(after?.p, pid1[0]?.p, 'same connection');
+    assert.deepEqual([after?.t, after?.u, after?.r], ['', '', '']);
+    // With no tenant set, a query fails rather than returning rows.
+    assert.equal(await pgCode(one`select * from note`), '22P02');
+  });
+
+  it('fails, rather than returning rows, on a fresh connection that never had a tenant', async () => {
+    const fresh = db.connect(ROLES.service, { max: 1 });
+    assert.equal(await pgCode(fresh`select * from note`), '42704');
+  });
+
+  it('lets a policy finer than the tenant use the user and roles, with no change to the query', async () => {
+    await superuser`truncate private_note`;
+    await tenantTransaction(sql, { tenantId: TENANT_A, userId: USER_1, roles: ['MEMBER'] }, (tx) => tx`insert into private_note (body) values ('mine')`);
+    await tenantTransaction(sql, { tenantId: TENANT_A, userId: USER_2, roles: ['MEMBER'] }, (tx) => tx`insert into private_note (body) values ('theirs')`);
+    const read = (userId: string, roles: string[]) =>
+      tenantTransaction(sql, { tenantId: TENANT_A, userId, roles }, (tx) => tx`select body from private_note order by body`).then((r) => r.map((x) => x.body));
+    assert.deepEqual(await read(USER_1, ['MEMBER']), ['mine']);
+    assert.deepEqual(await read(USER_2, ['MEMBER']), ['theirs']);
+    assert.deepEqual(await read(USER_2, ['MEMBER', 'ADMIN']), ['mine', 'theirs']);
+    assert.deepEqual(await read(USER_2, ['ADMINISTRATOR']), ['theirs'], 'roles match whole names only');
+  });
+
+  it('keeps concurrent transactions for different tenants apart', async () => {
+    await reset();
+    const results = await Promise.all(
+      Array.from({ length: 40 }, (_, i) => {
+        const scope = i % 2 ? A : B;
+        return tenantTransaction(sql, scope, async (tx) => {
+          const rows = await tx`select distinct tenant_id from note`;
+          await tx`select pg_sleep(0.002)`;
+          const [again] = await tx`select current_setting('app.tenant_id') t`;
+          return rows.length === 1 && rows[0]?.tenant_id === scope.tenantId && again?.t === scope.tenantId;
+        });
+      }),
+    );
+    assert.ok(results.every(Boolean));
+  });
+});
