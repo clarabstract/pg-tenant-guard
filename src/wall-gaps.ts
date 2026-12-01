@@ -4,7 +4,11 @@ import type { Sql } from 'postgres';
 export interface WallGap {
   /** What failed, such as `rls_not_forced` or `login_bypasses_rls`. */
   check: WallCheck;
-  /** Whether it's about a table (or view) or about the login the check ran as. */
+  /**
+   * `login` when it's about the login the check ran as or a role it can
+   * become; `table` for anything else in the database (tables, views,
+   * functions, rules, foreign servers).
+   */
   kind: 'table' | 'login';
   /** The table, constraint, view or role it concerns. */
   object: string;
@@ -19,8 +23,9 @@ export type WallCheck = keyof typeof CHECK_TEXT;
 const CHECK_TEXT = {
   rls_not_enabled: 'row-level security is not enabled',
   rls_not_forced: 'row-level security is not forced, so the table owner skips it',
+  tenant_id_not_uuid: 'tenant_id is not of type uuid',
   no_restrictive_tenant_wall:
-    "no restrictive policy for all commands and all roles compares tenant_id with current_setting('app.tenant_id')::uuid for both reads and writes",
+    "no restrictive policy for all commands and all roles compares tenant_id with current_setting('app.tenant_id')::uuid, using only built-in functions and operators, for both reads and writes",
   primary_key_without_tenant: 'the primary key does not include tenant_id',
   unique_without_tenant: 'a unique constraint does not include tenant_id',
   unique_index_without_tenant: 'a unique index does not include tenant_id',
@@ -31,12 +36,25 @@ const CHECK_TEXT = {
     "a table with no tenant_id is an inheritance parent of a tenant table, so reading it returns every tenant's rows",
   view_without_security_invoker: "a view over a tenant table runs with its owner's rights (no security_invoker)",
   materialized_view_over_tenant_table: 'a materialized view keeps tenant rows outside row-level security',
+  rule_over_tenant_table: 'a rule reads or writes a tenant table with the rights of a role that skips row-level security',
+  security_definer_function:
+    'a SECURITY DEFINER function runs as a role that skips row-level security or owns a tenant table (a trigger fires it without any EXECUTE grant)',
+  foreign_table_with_tenant: 'a foreign table has tenant_id, and row-level security cannot be enabled on a foreign table',
+  user_mapping_exists: 'a user mapping lets queries reach a database as another user, where the wall does not apply',
   login_is_superuser: 'the login is a superuser, which skips row-level security',
   login_bypasses_rls: 'the login has BYPASSRLS',
   login_can_become_privileged_role: 'the login belongs to a role that is a superuser or has BYPASSRLS',
   login_owns_or_is_member_of_owner: 'the login owns this tenant table, or belongs to the role that does',
-  login_can_truncate_tenant_table: 'the login may TRUNCATE this tenant table, which empties it for every tenant',
+  login_can_truncate_tenant_table: 'the login, or a role it can become, may TRUNCATE this tenant table, which empties it for every tenant',
   login_can_run_server_programs: 'the login belongs to pg_execute_server_program, so it can read the data files directly',
+  login_can_read_server_files:
+    'the login, or a role it can become, may EXECUTE a function that reads server files, so it can read the data files directly',
+  login_can_trigger_tenant_table:
+    "the login, or a role it can become, may create triggers on this tenant table, which run inside other tenants' transactions",
+  login_can_reference_tenant_table:
+    'the login, or a role it can become, may reference this tenant table in a foreign key, whose checks ignore row-level security',
+  login_owns_schema_of_tenant_table:
+    'the login owns the schema holding this tenant table, or belongs to the role that does, so it can drop and replace the table',
   login_has_app_setting_default: 'an app.* setting has a default that applies to the login, which would stand in for a missing one',
   session_has_app_setting: 'the session already has an app.* setting outside any transaction, which would stand in for a missing one',
 } as const;
@@ -48,6 +66,10 @@ const LOGIN_CHECKS = new Set<string>([
   'login_owns_or_is_member_of_owner',
   'login_can_truncate_tenant_table',
   'login_can_run_server_programs',
+  'login_can_read_server_files',
+  'login_can_trigger_tenant_table',
+  'login_can_reference_tenant_table',
+  'login_owns_schema_of_tenant_table',
   'login_has_app_setting_default',
   'session_has_app_setting',
 ]);
@@ -55,26 +77,45 @@ const LOGIN_CHECKS = new Set<string>([
 /** The policy text Postgres prints for the one accepted wall, via `pg_get_expr`. */
 export const WALL_EXPRESSION = "(tenant_id = (current_setting('app.tenant_id'::text))::uuid)";
 
-// A tenant table is any ordinary or partitioned table with a tenant_id column.
-// $1 is the list of schemas to check, or null for every non-system schema.
+// A tenant table is any ordinary or partitioned table with a tenant_id column
+// in the schemas checked, and every partition or inheritance child of one,
+// whatever its schema. $1 is the list of schemas to check, or null for every
+// non-system schema.
 // Based on STARTUP_CHECK_SQL in runtime-spikes/local-postgres/lib/checks.js,
-// with checks added for global tables, inheritance parents, exclusion
-// constraints, INCLUDE columns, TRUNCATE, server programs and session settings.
+// with checks added for global tables, inheritance, exclusion constraints,
+// INCLUDE columns, the wall's operator and column type, foreign tables and
+// servers, definer-rights functions and rules, privileges that get round
+// row-level security, and session settings.
 const WALL_GAPS_SQL = `
 with recursive
-tenant_table as (
-  select c.oid, c.oid::regclass::text as name, c.relrowsecurity, c.relforcerowsecurity, c.relowner
+has_tenant (oid) as (
+  select c.oid
   from pg_class c
   join pg_namespace n on n.oid = c.relnamespace
-  where c.relkind in ('r', 'p')
+  where c.relkind in ('r', 'p', 'f')
     and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\\_toast%'
     and ($1::text[] is null or n.nspname = any ($1::text[]))
     and exists (select 1 from pg_attribute a where a.attrelid = c.oid and a.attname = 'tenant_id' and not a.attisdropped)
+  union
+  select i.inhrelid from pg_inherits i join has_tenant h on i.inhparent = h.oid
 ),
+tenant_table as (
+  select c.oid, c.oid::regclass::text as name, c.relrowsecurity, c.relforcerowsecurity, c.relowner, c.relnamespace,
+         (select a.atttypid from pg_attribute a where a.attrelid = c.oid and a.attname = 'tenant_id' and not a.attisdropped) as tenant_type
+  from pg_class c
+  where c.oid in (select oid from has_tenant) and c.relkind in ('r', 'p')
+),
+-- The printed text must match, and the policy may depend on nothing but its
+-- own table: built-in functions, operators and types leave no pg_depend rows,
+-- so a user-defined operator or function that prints the same is refused.
 wall as (
   select p.polrelid, pg_get_expr(p.polqual, p.polrelid) as using_expr, pg_get_expr(p.polwithcheck, p.polrelid) as check_expr
   from pg_policy p
   where not p.polpermissive and p.polcmd = '*' and p.polroles = '{0}'
+    and not exists (
+      select 1 from pg_depend d
+      where d.classid = 'pg_policy'::regclass and d.objid = p.oid
+        and not (d.refclassid = 'pg_class'::regclass and d.refobjid = p.polrelid))
 ),
 key_col as (
   select con.oid, con.conname, con.contype, con.conrelid, con.confrelid,
@@ -118,6 +159,21 @@ login as (
   from pg_roles r
   where r.rolname = session_user or r.rolname = current_user
 ),
+-- Every role the login can act as: itself and every role it belongs to, with or without INHERIT.
+reachable as (
+  select r.oid, r.rolname from pg_roles r where exists (select 1 from login l where pg_has_role(l.oid, r.oid, 'MEMBER'))
+),
+-- Roles that skip row-level security when code runs with their rights.
+unwalled_role as (
+  select oid from pg_roles where rolsuper or rolbypassrls
+),
+rule_over_tenant as (
+  select distinct r.ev_class, r.rulename
+  from pg_rewrite r
+  join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = r.oid and d.refclassid = 'pg_class'::regclass
+  where r.rulename <> '_RETURN'
+    and (d.refobjid in (select oid from tenant_table) or d.refobjid in (select view_oid from over_tenant))
+),
 problem (check_name, object, detail) as (
   select 'rls_not_enabled', name, null from tenant_table where not relrowsecurity
   union all
@@ -136,6 +192,8 @@ problem (check_name, object, detail) as (
     select 1 from wall w where w.polrelid = t.oid
       and w.using_expr = '${WALL_EXPRESSION.replaceAll("'", "''")}'
       and (w.check_expr is null or w.check_expr = w.using_expr))
+  union all
+  select 'tenant_id_not_uuid', name, format_type(tenant_type, null) from tenant_table where tenant_type <> 'pg_catalog.uuid'::regtype
   union all
   select 'primary_key_without_tenant', t.name, coalesce((select array_to_string(cols, ',') from key_col k where k.conrelid = t.oid and k.contype = 'p'), 'no primary key')
   from tenant_table t
@@ -177,6 +235,21 @@ problem (check_name, object, detail) as (
   select 'materialized_view_over_tenant_table', v.oid::regclass::text, null
   from pg_class v where v.oid in (select view_oid from over_tenant) and v.relkind = 'm'
   union all
+  select 'rule_over_tenant_table', r.ev_class::regclass::text || '.' || r.rulename, pg_get_userbyid(c.relowner)
+  from rule_over_tenant r join pg_class c on c.oid = r.ev_class
+  where c.relowner in (select oid from unwalled_role)
+  union all
+  select 'security_definer_function', p.oid::regprocedure::text, pg_get_userbyid(p.proowner)
+  from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+  where p.prosecdef and n.nspname not in ('pg_catalog', 'information_schema')
+    and (p.proowner in (select oid from unwalled_role)
+         or exists (select 1 from tenant_table t where pg_has_role(p.proowner, t.relowner, 'MEMBER')))
+  union all
+  select 'foreign_table_with_tenant', c.oid::regclass::text, null
+  from pg_class c where c.oid in (select oid from has_tenant) and c.relkind = 'f'
+  union all
+  select 'user_mapping_exists', m.srvname || ' / ' || m.usename, null from pg_user_mappings m
+  union all
   select 'login_is_superuser', rolname, null from login where rolsuper
   union all
   select 'login_bypasses_rls', rolname, null from login where rolbypassrls
@@ -190,8 +263,23 @@ problem (check_name, object, detail) as (
   select 'login_owns_or_is_member_of_owner', t.name, pg_get_userbyid(t.relowner)
   from tenant_table t where exists (select 1 from login l where pg_has_role(l.oid, t.relowner, 'MEMBER'))
   union all
-  select 'login_can_truncate_tenant_table', t.name, l.rolname
-  from tenant_table t join login l on has_table_privilege(l.oid, t.oid, 'TRUNCATE')
+  select 'login_can_truncate_tenant_table', t.name, string_agg(r.rolname, ',' order by r.rolname)
+  from tenant_table t join reachable r on has_table_privilege(r.oid, t.oid, 'TRUNCATE') group by t.name
+  union all
+  select 'login_can_trigger_tenant_table', t.name, string_agg(r.rolname, ',' order by r.rolname)
+  from tenant_table t join reachable r on has_table_privilege(r.oid, t.oid, 'TRIGGER') group by t.name
+  union all
+  select 'login_can_reference_tenant_table', t.name, string_agg(r.rolname, ',' order by r.rolname)
+  from tenant_table t join reachable r on has_table_privilege(r.oid, t.oid, 'REFERENCES') group by t.name
+  union all
+  select 'login_owns_schema_of_tenant_table', t.name, pg_get_userbyid(n.nspowner)
+  from tenant_table t join pg_namespace n on n.oid = t.relnamespace
+  where exists (select 1 from login l where pg_has_role(l.oid, n.nspowner, 'MEMBER'))
+  union all
+  select 'login_can_read_server_files', f.oid::regprocedure::text, string_agg(r.rolname, ',' order by r.rolname)
+  from pg_proc f join reachable r on has_function_privilege(r.oid, f.oid, 'EXECUTE')
+  where f.pronamespace = 'pg_catalog'::regnamespace and f.proname in ('pg_read_file', 'pg_read_binary_file', 'lo_import')
+  group by f.oid
   union all
   select 'login_can_run_server_programs', l.rolname, null
   from login l where pg_has_role(l.oid, 'pg_execute_server_program', 'MEMBER')

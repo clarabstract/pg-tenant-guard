@@ -14,11 +14,11 @@ function fakeSql() {
       const call = { mode, queries: [] as { text: string; values: unknown[] }[] };
       calls.push(call);
       // Answers the scope queries as Postgres would: the settings as just set, no temporary tables.
-      let state = { tenant_id: '', user_id: '', roles: '', temp_relations: 0 };
+      let state = { tenant_id: '', user_id: '', roles: '', db_role: 'service', temp_relations: 0, held_cursors: 0 };
       const tx = (strings: TemplateStringsArray, ...values: unknown[]) => {
         call.queries.push({ text: strings.join('$'), values });
         if (strings.join('').includes('set_config')) {
-          state = { tenant_id: values[1] as string, user_id: values[3] as string, roles: values[5] as string, temp_relations: 0 };
+          state = { tenant_id: values[1] as string, user_id: values[3] as string, roles: values[5] as string, db_role: 'service', temp_relations: 0, held_cursors: 0 };
           return Promise.resolve([state]);
         }
         return Promise.resolve([]);

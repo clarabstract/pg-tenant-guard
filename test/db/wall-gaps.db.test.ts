@@ -250,13 +250,29 @@ CREATE ROLE ${role('upper_default')} LOGIN PASSWORD '${role('upper_default')}' N
 ALTER ROLE ${role('upper_default')} SET "APP.TENANT_ID" = '${TENANT_A}';
 CREATE ROLE ${role('truncator')} LOGIN PASSWORD '${role('truncator')}' NOSUPERUSER NOBYPASSRLS;
 CREATE ROLE ${role('programs')} LOGIN PASSWORD '${role('programs')}' NOSUPERUSER NOBYPASSRLS IN ROLE pg_execute_server_program;
+CREATE ROLE ${role('truncate_group')} NOLOGIN;
+CREATE ROLE ${role('in_truncate_group')} LOGIN PASSWORD '${role('in_truncate_group')}' NOINHERIT IN ROLE ${role('truncate_group')};
+CREATE ROLE ${role('reader')} LOGIN PASSWORD '${role('reader')}';
+CREATE ROLE ${role('import_group')} NOLOGIN;
+CREATE ROLE ${role('importer')} LOGIN PASSWORD '${role('importer')}' NOINHERIT IN ROLE ${role('import_group')};
+CREATE ROLE ${role('triggerer')} LOGIN PASSWORD '${role('triggerer')}';
+CREATE ROLE ${role('referencer')} LOGIN PASSWORD '${role('referencer')}';
+CREATE ROLE ${role('schema_owner')} LOGIN PASSWORD '${role('schema_owner')}';
 `);
-    await db.migrate(`GRANT TRUNCATE ON note TO ${role('truncator')}`);
+    await db.migrate(`GRANT TRUNCATE ON note TO ${role('truncator')};
+GRANT TRUNCATE ON note TO ${role('truncate_group')};
+GRANT TRIGGER ON note TO ${role('triggerer')};
+GRANT REFERENCES ON note TO ${role('referencer')};`);
+    await db.asSuperuser(`GRANT EXECUTE ON FUNCTION pg_read_binary_file(text) TO ${role('reader')};
+GRANT EXECUTE ON FUNCTION lo_import(text) TO ${role('import_group')};
+CREATE SCHEMA owned AUTHORIZATION ${role('schema_owner')};
+GRANT USAGE, CREATE ON SCHEMA owned TO ${ROLES.owner};`);
+    await db.migrate(`CREATE TABLE owned.thing (tenant_id uuid NOT NULL, id uuid NOT NULL, PRIMARY KEY (tenant_id, id));${walled('owned.thing')}`);
   });
   after(async () => {
     await db.drop();
     await clusterSql(
-      ['programs', 'truncator', 'upper_default', 'in_group', 'group', 'defaulted', 'in_privileged', 'privileged', 'in_owner', 'bypass'].map((n) => `DROP ROLE IF EXISTS ${role(n)};`).join('\n'),
+      ['schema_owner', 'referencer', 'triggerer', 'importer', 'import_group', 'reader', 'in_truncate_group', 'truncate_group', 'programs', 'truncator', 'upper_default', 'in_group', 'group', 'defaulted', 'in_privileged', 'privileged', 'in_owner', 'bypass'].map((n) => `DROP ROLE IF EXISTS ${role(n)};`).join('\n'),
     );
   });
 
@@ -312,6 +328,36 @@ CREATE ROLE ${role('programs')} LOGIN PASSWORD '${role('programs')}' NOSUPERUSER
   it('finds a login that may TRUNCATE a tenant table', async () => {
     const gaps = await loginGaps(role('truncator'));
     assert.deepEqual(gaps.map((g) => [g.check, g.object]), [['login_can_truncate_tenant_table', 'note']]);
+  });
+
+  it('finds a login that can SET ROLE to a role that may TRUNCATE, even without inheriting it', async () => {
+    const gaps = await loginGaps(role('in_truncate_group'));
+    assert.deepEqual(gaps.map((g) => [g.check, g.object, g.detail]), [['login_can_truncate_tenant_table', 'note', role('truncate_group')]]);
+  });
+
+  it('finds a login that may EXECUTE pg_read_binary_file', async () => {
+    const gaps = await loginGaps(role('reader'));
+    assert.deepEqual(gaps.map((g) => [g.check, g.object]), [['login_can_read_server_files', 'pg_read_binary_file(text)']]);
+  });
+
+  it('finds a login that can become a role that may EXECUTE lo_import', async () => {
+    const gaps = await loginGaps(role('importer'));
+    assert.deepEqual(gaps.map((g) => [g.check, g.object, g.detail]), [['login_can_read_server_files', 'lo_import(text)', role('import_group')]]);
+  });
+
+  it('finds a login that may create triggers on a tenant table', async () => {
+    const gaps = await loginGaps(role('triggerer'));
+    assert.deepEqual(gaps.map((g) => [g.check, g.object]), [['login_can_trigger_tenant_table', 'note']]);
+  });
+
+  it('finds a login that may reference a tenant table in a foreign key', async () => {
+    const gaps = await loginGaps(role('referencer'));
+    assert.deepEqual(gaps.map((g) => [g.check, g.object]), [['login_can_reference_tenant_table', 'note']]);
+  });
+
+  it('finds a login that owns the schema holding a tenant table', async () => {
+    const gaps = await loginGaps(role('schema_owner'));
+    assert.deepEqual(gaps.map((g) => [g.check, g.object]), [['login_owns_schema_of_tenant_table', 'owned.thing']]);
   });
 
   it('finds a login that can run programs on the server', async () => {
@@ -375,5 +421,70 @@ CREATE TABLE shadowed (tenant_id uuid NOT NULL, id uuid NOT NULL, PRIMARY KEY (t
     const [row] = await tenantTransaction(db.connect(ROLES.service), { tenantId: TENANT_B, userId: USER_1, roles: [] }, (tx) =>
       tx`select pg_catalog.current_setting('app.tenant_id') t`);
     assert.equal(row?.t, TENANT_B);
+  });
+});
+
+describe('findWallGaps: lookalike walls, other schemas, definer rights and foreign data', () => {
+  let db: TestDatabase;
+  let gaps: WallGap[];
+  before(async () => {
+    db = await createTestDatabase('guard_wall_definer');
+    await db.migrate(NOTE_TABLE);
+    // A text tenant_id with an operator that always says yes prints exactly like the wall.
+    await db.migrate(`
+CREATE FUNCTION public.always_equal(text, uuid) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'select true';
+CREATE OPERATOR public.= (leftarg = text, rightarg = uuid, function = public.always_equal);
+CREATE TABLE t_text_tenant (tenant_id text NOT NULL, id uuid NOT NULL, PRIMARY KEY (tenant_id, id));${walled('t_text_tenant')}
+
+-- A partition, and an inheritance child, in a schema the check isn't asked about.
+CREATE TABLE t_partitioned (tenant_id uuid NOT NULL, id uuid NOT NULL, PRIMARY KEY (tenant_id, id)) PARTITION BY HASH (tenant_id);${walled('t_partitioned')}
+CREATE SCHEMA parts;
+CREATE TABLE parts.t_partition PARTITION OF t_partitioned FOR VALUES WITH (modulus 1, remainder 0);
+CREATE TABLE parts.t_child (extra text) INHERITS (note);
+
+-- Definer-rights code owned by the table owner, and an owner-owned rule (which stays walled).
+CREATE FUNCTION public.owner_definer() RETURNS setof text LANGUAGE sql SECURITY DEFINER SET search_path = public AS 'select body from note';
+CREATE FUNCTION public.owner_invoker() RETURNS setof text LANGUAGE sql SET search_path = public AS 'select body from note';
+CREATE TABLE owner_ping (x int); CREATE TABLE owner_pong (body text);
+CREATE RULE copy_notes AS ON INSERT TO owner_ping DO ALSO INSERT INTO owner_pong SELECT body FROM note;`);
+    await db.asSuperuser(`
+CREATE FUNCTION public.superuser_definer() RETURNS setof text LANGUAGE sql SECURITY DEFINER SET search_path = public AS 'select body from note';
+CREATE TABLE su_ping (x int); CREATE TABLE su_pong (body text);
+CREATE RULE copy_notes AS ON INSERT TO su_ping DO ALSO INSERT INTO su_pong SELECT body FROM note;
+CREATE EXTENSION postgres_fdw;
+CREATE SERVER elsewhere FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host '127.0.0.1', port '${db.port}', dbname '${db.name}');
+CREATE FOREIGN TABLE remote_note (tenant_id uuid, id uuid, body text) SERVER elsewhere OPTIONS (table_name 'note');
+CREATE USER MAPPING FOR ${ROLES.service} SERVER elsewhere OPTIONS (user 'postgres', password 'postgres');`);
+    gaps = await findWallGaps(db.connect(ROLES.service), { schemas: ['public'] });
+  });
+  after(async () => {
+    await db.drop();
+  });
+
+  const expected: [string, string, string][] = [
+    ['tenant_id_not_uuid', 't_text_tenant', 'a tenant_id that is not a uuid'],
+    ['no_restrictive_tenant_wall', 't_text_tenant', 'a wall that prints right but uses a user-defined operator'],
+    ['rls_not_enabled', 'parts.t_partition', 'a partition in a schema not asked about'],
+    ['rls_not_enabled', 'parts.t_child', 'an inheritance child in a schema not asked about'],
+    ['security_definer_function', 'superuser_definer()', 'a SECURITY DEFINER function owned by a superuser'],
+    ['security_definer_function', 'owner_definer()', "a SECURITY DEFINER function owned by a tenant table's owner"],
+    ['rule_over_tenant_table', 'su_ping.copy_notes', 'a rule on a superuser-owned table that reads a tenant table'],
+    ['foreign_table_with_tenant', 'remote_note', 'a foreign table with tenant_id'],
+    ['user_mapping_exists', 'elsewhere', 'a user mapping'],
+  ];
+  for (const [check, object, label] of expected) {
+    it(`finds ${label}`, () => {
+      assert.ok(gaps.some((g) => g.check === check && (g.object === object || g.object.startsWith(`${object} `))), `expected ${check} on ${object}; found:\n${describeGaps(gaps)}`);
+    });
+  }
+
+  it('reports nothing about an invoker function or a rule owned by the table owner', () => {
+    const wrong = gaps.filter((g) => g.object.startsWith('owner_invoker') || g.object.startsWith('owner_ping'));
+    assert.deepEqual(wrong, []);
+  });
+
+  it('reports nothing about the walled tables', () => {
+    const wrong = gaps.filter((g) => g.object === 'note' || g.object === 't_partitioned');
+    assert.deepEqual(wrong, []);
   });
 });

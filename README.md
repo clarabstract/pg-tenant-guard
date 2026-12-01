@@ -4,8 +4,8 @@
 
 > **Status: vibecoded, not reviewed.** Written by Claude, an AI coding agent,
 > in one unattended session from a brief, then checked against the approved
-> plan and attacked for gaps by a second Claude session; no human has read
-> the code. It has
+> plan and attacked for gaps by two further Claude sessions; no human has
+> read the code. It has
 > unit tests and tests against a real PostgreSQL 18, but treat it as
 > unaudited: this is the part whose failure lets one tenant read another's
 > data. Details in [AI-DECLARATION.md](AI-DECLARATION.md).
@@ -37,14 +37,22 @@ const rows = await tenantTransaction(
 `app.tenant_id`, `app.user_id` and `app.roles` (comma-separated) with
 `set_config(..., true)`, so none of them outlives the transaction, then runs
 the work. It commits when the work resolves and rolls back when it throws.
-Before committing it reads the three settings back and checks that the
-connection holds no temporary tables; if a setting changed, the transaction
-ended early or a temporary table exists, it rolls back and throws
-`TenantTransactionError`. The same temporary-table check runs before the work,
-so a table left on a pooled connection by code outside the guard is refused
-too. Temporary tables outlive the transaction, so one tenant's rows in one
-would reach the next transaction on that connection; `ON COMMIT DROP` tables
-are refused as well. The guard's own SQL is schema-qualified, so functions on
+Before committing it reads the three settings and `current_user` back and
+checks that the connection holds no temporary tables and no `WITH HOLD`
+cursors; if a setting or the database role changed, the transaction ended
+early, or a temporary table or held cursor exists, it rolls back (which also
+undoes a session-wide `SET` or `SET ROLE` made in the work) and throws
+`TenantTransactionError`. The temporary-table and cursor checks also run
+before the work, so ones left on a pooled connection by code outside the
+guard are refused too. Both outlive the transaction, so one tenant's rows in
+them would reach the next transaction on that connection; `ON COMMIT DROP`
+tables are refused as well. Left alone, because they carry no rows into the
+next transaction: prepared statements (policies are bound when created, so
+they run with the next tenant's setting), a session `search_path` (same
+reason), `LISTEN` and session advisory locks.
+
+A transaction costs four round trips plus the work's own: `BEGIN`, the
+settings query, the closing check and `COMMIT`. The guard's own SQL is schema-qualified, so functions on
 the login's `search_path` can't stand in for `set_config` or
 `current_setting`.
 A scope that isn't safe to set (a tenant that isn't a UUID, a role with a
@@ -59,12 +67,17 @@ shows up schema-qualified and isn't taken for the wall.
 
 ## What the wall check looks for
 
-Every ordinary or partitioned table with a `tenant_id` column must have:
+Every ordinary or partitioned table with a `tenant_id` column in the
+schemas checked, and every partition and inheritance child of one in any
+schema, must have:
 
 - row-level security enabled and forced;
+- `tenant_id` of type `uuid`;
 - a restrictive policy for all commands and all roles whose `USING` is
   exactly `tenant_id = current_setting('app.tenant_id')::uuid`, with no
-  `WITH CHECK` or the same one (a looser check lets other tenants' rows in);
+  `WITH CHECK` or the same one (a looser check lets other tenants' rows in),
+  and which depends on nothing but its own table, so a user-defined operator
+  or function that prints the same text is refused;
 - `tenant_id` in its primary key and in every unique key and unique index
   as a key column (an `INCLUDE` column doesn't count), compared with `=` in
   every exclusion constraint, and mapped to `tenant_id` in every foreign key
@@ -77,21 +90,39 @@ And:
 - no table without `tenant_id` that references a tenant table;
 - no table without `tenant_id` that a tenant table inherits from, at any
   depth: reading the parent returns the children's rows under the parent's
-  rules, which are none.
+  rules, which are none;
+- no foreign table with `tenant_id` (row-level security can't be enabled on
+  one) and no user mapping at all: a mapping lets queries reach a database as
+  another user, directly, through `dblink` or through definer-rights code,
+  and the wall can't follow them there;
+- no `SECURITY DEFINER` function (outside `pg_catalog`) owned by a role that
+  is a superuser, has `BYPASSRLS`, or owns a tenant table or belongs to its
+  owner, whether or not the login may execute it: a trigger fires it without
+  an `EXECUTE` grant, and a table owner's rights can turn `FORCE` off;
+- no rule on a table owned by a superuser or `BYPASSRLS` role whose actions
+  read or write a tenant table, directly or through a view. A rule on a table
+  owned by an ordinary role stays walled and is allowed.
 
 The login (`session_user` and `current_user`) must not be a superuser, have
 `BYPASSRLS`, belong to a role that is either, own a tenant table or belong
-to the role that does, hold `TRUNCATE` on a tenant table (it ignores
-row-level security), belong to `pg_execute_server_program` (it can read the
-data files), or have an `app.*` default from `ALTER ROLE`/`ALTER DATABASE`
-(names matched case-insensitively). Its session must not already carry an
-`app.*` setting.
+to the role that does, own the schema of a tenant table or belong to its
+owner (it can drop and replace the table), belong to
+`pg_execute_server_program` (it can read the data files), or have an `app.*`
+default from `ALTER ROLE`/`ALTER DATABASE` (names matched
+case-insensitively). Neither it nor any role it can `SET ROLE` to, inherited
+or not, may hold `TRUNCATE` (it ignores row-level security), `TRIGGER` (a
+trigger runs inside other tenants' transactions) or `REFERENCES` (foreign-key
+checks ignore row-level security, so a key can test for another tenant's IDs)
+on a tenant table, or `EXECUTE` on `pg_read_file`, `pg_read_binary_file` or
+`lo_import` (they read the data files). Its session must not already carry
+an `app.*` setting.
 
-Not checked: security-definer functions that read tenant tables;
-`pg_read_server_files` and `pg_write_server_files` (no way past the wall was
-shown with them, unlike `pg_execute_server_program`); and policies
-equivalent to the wall but written differently (they're reported as gaps,
-which errs safe).
+Not checked: `pg_read_server_files` and `pg_write_server_files` membership on
+its own (without `EXECUTE` on the functions above, reading a data file
+through `COPY` fails on its NUL bytes), `lo_export` and other ways of
+writing server files (no way past the wall was shown); definer-rights code
+owned by ordinary roles (it stays walled); and policies equivalent to the
+wall but written differently (they're reported as gaps, which errs safe).
 
 Not prevented: handler SQL that ends the transaction itself (`COMMIT`) and
 then writes. In a read-only transaction that write lands; the guard reports

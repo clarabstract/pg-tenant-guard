@@ -2,7 +2,7 @@ import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Sql } from 'postgres';
 import { tenantTransaction, TenantTransactionError } from '../../src/index.ts';
-import { createTestDatabase, ROLES, type TestDatabase } from '../support/cluster.ts';
+import { createTestDatabase, clusterSql, ROLES, type TestDatabase } from '../support/cluster.ts';
 import { NOTE_TABLE, PRIVATE_NOTE_TABLE, TENANT_A, TENANT_B, USER_1, USER_2 } from '../support/fixtures.ts';
 
 const A = { tenantId: TENANT_A, userId: USER_1, roles: ['MEMBER'] };
@@ -222,5 +222,51 @@ describe('tenantTransaction against Postgres', () => {
       TenantTransactionError,
     );
     await superuser`delete from colour`;
+  });
+
+  it("refuses a WITH HOLD cursor, so one tenant's rows can't be fetched in the next transaction on the connection", async () => {
+    await reset();
+    const one = db.connect(ROLES.service, { max: 1 });
+    await assert.rejects(
+      tenantTransaction(one, B, (tx) => tx.unsafe('declare stash cursor with hold for select body from note')),
+      TenantTransactionError,
+    );
+    assert.equal(await pgCode(tenantTransaction(one, A, (tx) => tx.unsafe('fetch all from stash'))), '34000', 'closed with the rollback');
+  });
+
+  it('refuses, and so undoes, a session-wide SET ROLE made in the work', async () => {
+    const group = `${db.name}_group`;
+    await clusterSql(`CREATE ROLE ${group} NOLOGIN; GRANT ${group} TO ${ROLES.service};`);
+    try {
+      const one = db.connect(ROLES.service, { max: 1 });
+      await assert.rejects(tenantTransaction(one, A, (tx) => tx.unsafe(`set role ${group}`)), TenantTransactionError);
+      const [after] = await one`select current_user u`;
+      assert.equal(after?.u, ROLES.service);
+    } finally {
+      await clusterSql(`DROP ROLE ${group}`);
+    }
+  });
+
+  it("runs a statement prepared in one tenant's transaction with the next tenant's rows", async () => {
+    await reset();
+    const one = db.connect(ROLES.service, { max: 1 });
+    await tenantTransaction(one, B, (tx) => tx.unsafe('prepare bodies as select body from note'));
+    const rows: { body: string }[] = await tenantTransaction(one, A, (tx) => tx.unsafe('execute bodies'));
+    assert.deepEqual(rows.map((r) => r.body).sort(), ['a1', 'a2']);
+    await one.unsafe('deallocate bodies');
+  });
+
+  it("keeps the wall when the work leaves a search_path that finds a lookalike current_setting: policies are bound when created", async () => {
+    await reset();
+    await db.migrate(`CREATE FUNCTION public.current_setting(text) RETURNS text LANGUAGE sql STABLE AS $$ select '${TENANT_B}'::text $$`);
+    try {
+      const one = db.connect(ROLES.service, { max: 1 });
+      await tenantTransaction(one, B, (tx) => tx.unsafe('set search_path = public, pg_catalog'));
+      const rows = await tenantTransaction(one, A, (tx) => tx`select body from note order by body`);
+      assert.deepEqual(rows.map((r) => r.body), ['a1', 'a2']);
+      await one.unsafe('reset search_path');
+    } finally {
+      await db.migrate('DROP FUNCTION public.current_setting(text)');
+    }
   });
 });
