@@ -2,6 +2,7 @@ export {
   SETTINGS,
   tenantTransaction,
   InvalidTenantScopeError,
+  TenantTransactionError,
   type TenantScope,
 } from './tenant-transaction.ts';
 export {

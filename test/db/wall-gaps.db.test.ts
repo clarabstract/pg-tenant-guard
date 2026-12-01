@@ -1,10 +1,20 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { findWallGaps, assertTenantWall, TenantWallError, type WallGap } from '../../src/index.ts';
+import { findWallGaps, assertTenantWall, TenantWallError, tenantTransaction, type WallGap } from '../../src/index.ts';
 import { createTestDatabase, clusterSql, ROLES, type TestDatabase } from '../support/cluster.ts';
-import { NOTE_TABLE, PRIVATE_NOTE_TABLE, TENANT_A } from '../support/fixtures.ts';
+import { NOTE_TABLE, PRIVATE_NOTE_TABLE, TENANT_A, TENANT_B, USER_1 } from '../support/fixtures.ts';
 
 const TENANT = "current_setting('app.tenant_id')::uuid";
+
+/** RLS enabled and forced, the wall, and an open permissive policy: everything a tenant table needs but its keys. */
+function walled(table: string): string {
+  return `
+ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY;
+ALTER TABLE ${table} FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_wall ON ${table} AS RESTRICTIVE USING (tenant_id = ${TENANT});
+CREATE POLICY anyone_inside ON ${table} USING (true);
+GRANT SELECT, INSERT, UPDATE, DELETE ON ${table} TO ${ROLES.service};`;
+}
 
 function has(gaps: WallGap[], check: string, object: string): boolean {
   return gaps.some((g) => g.check === check && (g.object === object || g.object.startsWith(`${object}.`)));
@@ -19,6 +29,7 @@ describe('findWallGaps: tables', () => {
 
   before(async () => {
     db = await createTestDatabase('guard_wall_tables');
+    await db.asSuperuser('CREATE EXTENSION btree_gist');
     await db.migrate(NOTE_TABLE + PRIVATE_NOTE_TABLE);
   });
   after(async () => {
@@ -110,6 +121,21 @@ ALTER TABLE t_fk_crossed FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant_wall ON t_fk_crossed AS RESTRICTIVE USING (tenant_id = ${TENANT});
 CREATE POLICY anyone_inside ON t_fk_crossed USING (true);
 
+CREATE TABLE t_unique_include (tenant_id uuid NOT NULL, id uuid NOT NULL, code text NOT NULL, PRIMARY KEY (tenant_id, id));
+CREATE UNIQUE INDEX t_unique_include_code ON t_unique_include (code) INCLUDE (tenant_id);${walled('t_unique_include')}
+
+CREATE TABLE t_exclusion_not_equal (tenant_id uuid NOT NULL, id uuid NOT NULL, during tstzrange NOT NULL,
+  PRIMARY KEY (tenant_id, id), EXCLUDE USING gist (tenant_id WITH <>, during WITH &&));${walled('t_exclusion_not_equal')}
+
+CREATE TABLE t_keys_ok (tenant_id uuid NOT NULL, id uuid NOT NULL, code text NOT NULL, during tstzrange NOT NULL,
+  PRIMARY KEY (tenant_id, id), EXCLUDE USING gist (tenant_id WITH =, during WITH &&));
+CREATE UNIQUE INDEX t_keys_ok_code ON t_keys_ok (tenant_id, code) INCLUDE (during);${walled('t_keys_ok')}
+
+CREATE TABLE g_inherited (id uuid NOT NULL, body text);
+CREATE TABLE t_inherits_global (tenant_id uuid NOT NULL, PRIMARY KEY (tenant_id, id)) INHERITS (g_inherited);${walled('t_inherits_global')}
+CREATE TABLE t_inherits_tenant () INHERITS (t_inherits_global);
+ALTER TABLE t_inherits_tenant ADD PRIMARY KEY (tenant_id, id);${walled('t_inherits_tenant')}
+
 CREATE TABLE g_points_at_tenant (code text PRIMARY KEY, tenant_id_of_note uuid, note_id uuid,
   FOREIGN KEY (tenant_id_of_note, note_id) REFERENCES note (tenant_id, id));
 
@@ -140,6 +166,9 @@ CREATE MATERIALIZED VIEW mv_note AS SELECT * FROM note WITH NO DATA;
       ['foreign_key_without_tenant', 't_fk_single', 'a single-column foreign key to a tenant table'],
       ['foreign_key_without_tenant', 't_fk_crossed', "a foreign key mapping another column to the parent's tenant"],
       ['global_table_references_tenant_table', 'g_points_at_tenant', 'a global table referencing a tenant table'],
+      ['unique_index_without_tenant', 't_unique_include', 'a unique index with tenant_id only as an INCLUDE column'],
+      ['exclusion_without_tenant', 't_exclusion_not_equal', 'an exclusion constraint comparing tenant_id with <>'],
+      ['global_table_inherited_by_tenant_table', 'g_inherited', 'a global table that a tenant table inherits from, at any depth'],
       ['view_without_security_invoker', 'v_no_invoker', 'a view without security_invoker'],
       ['view_without_security_invoker', 'v_invoker_off', 'a view with security_invoker = false'],
       ['view_without_security_invoker', 'v_nested_no_invoker', 'a view over an invoker view over a tenant table'],
@@ -153,7 +182,7 @@ CREATE MATERIALIZED VIEW mv_note AS SELECT * FROM note WITH NO DATA;
     }
 
     it('reports nothing about the good tables, the global table or a view over it', () => {
-      const good = ['note', 'note_tag', 'private_note', 'colour', 'note_view', 'v_colour'];
+      const good = ['note', 'note_tag', 'private_note', 'colour', 'note_view', 'v_colour', 't_keys_ok', 't_inherits_global', 't_inherits_tenant'];
       const wrong = gaps.filter((g) => good.some((o) => g.object === o || g.object.startsWith(`${o}.`)));
       assert.deepEqual(wrong, []);
     });
@@ -174,6 +203,16 @@ CREATE MATERIALIZED VIEW mv_note AS SELECT * FROM note WITH NO DATA;
         for (const gap of gaps) assert.ok(error.message.includes(gap.message));
         return true;
       });
+    });
+
+    it('names every tenant table under a global parent', () => {
+      const gap = gaps.find((g) => g.check === 'global_table_inherited_by_tenant_table');
+      assert.equal(gap?.detail, 't_inherits_global,t_inherits_tenant');
+    });
+
+    it('refuses an empty schema list or an unknown schema, rather than checking nothing', async () => {
+      await assert.rejects(findWallGaps(db.connect(ROLES.service), { schemas: [] }), /at least one schema/);
+      await assert.rejects(findWallGaps(db.connect(ROLES.service), { schemas: ['public', 'pubic'] }), /No such schema to check: pubic/);
     });
 
     it('checks only the schemas asked for', async () => {
@@ -207,12 +246,17 @@ ALTER ROLE ${role('defaulted')} SET app.tenant_id = '${TENANT_A}';
 CREATE ROLE ${role('group')} NOLOGIN;
 ALTER ROLE ${role('group')} IN DATABASE ${db.name} SET app.roles = 'ADMIN';
 CREATE ROLE ${role('in_group')} LOGIN PASSWORD '${role('in_group')}' NOSUPERUSER NOBYPASSRLS IN ROLE ${role('group')};
+CREATE ROLE ${role('upper_default')} LOGIN PASSWORD '${role('upper_default')}' NOSUPERUSER NOBYPASSRLS;
+ALTER ROLE ${role('upper_default')} SET "APP.TENANT_ID" = '${TENANT_A}';
+CREATE ROLE ${role('truncator')} LOGIN PASSWORD '${role('truncator')}' NOSUPERUSER NOBYPASSRLS;
+CREATE ROLE ${role('programs')} LOGIN PASSWORD '${role('programs')}' NOSUPERUSER NOBYPASSRLS IN ROLE pg_execute_server_program;
 `);
+    await db.migrate(`GRANT TRUNCATE ON note TO ${role('truncator')}`);
   });
   after(async () => {
     await db.drop();
     await clusterSql(
-      ['in_group', 'group', 'defaulted', 'in_privileged', 'privileged', 'in_owner', 'bypass'].map((n) => `DROP ROLE IF EXISTS ${role(n)};`).join('\n'),
+      ['programs', 'truncator', 'upper_default', 'in_group', 'group', 'defaulted', 'in_privileged', 'privileged', 'in_owner', 'bypass'].map((n) => `DROP ROLE IF EXISTS ${role(n)};`).join('\n'),
     );
   });
 
@@ -260,6 +304,21 @@ CREATE ROLE ${role('in_group')} LOGIN PASSWORD '${role('in_group')}' NOSUPERUSER
     assert.ok(gaps.some((g) => g.check === 'login_has_app_setting_default'), describeGaps(gaps));
   });
 
+  it('finds an app.* default whose name was written in upper case', async () => {
+    const gaps = await loginGaps(role('upper_default'));
+    assert.ok(gaps.some((g) => g.check === 'login_has_app_setting_default'), describeGaps(gaps));
+  });
+
+  it('finds a login that may TRUNCATE a tenant table', async () => {
+    const gaps = await loginGaps(role('truncator'));
+    assert.deepEqual(gaps.map((g) => [g.check, g.object]), [['login_can_truncate_tenant_table', 'note']]);
+  });
+
+  it('finds a login that can run programs on the server', async () => {
+    const gaps = await loginGaps(role('programs'));
+    assert.deepEqual(gaps.map((g) => [g.check, g.object]), [['login_can_run_server_programs', role('programs')]]);
+  });
+
   it('finds a tenant passed as a connection parameter', async () => {
     const gaps = await loginGaps(ROLES.service, { connection: { 'app.tenant_id': TENANT_A } });
     assert.ok(gaps.some((g) => g.check === 'session_has_app_setting' && g.object === 'app.tenant_id'), describeGaps(gaps));
@@ -284,5 +343,37 @@ describe('findWallGaps: a database-wide default', () => {
   it('finds an app.* default that applies to every role in the database', async () => {
     const gaps = await findWallGaps(db.connect(ROLES.service));
     assert.ok(gaps.some((g) => g.check === 'login_has_app_setting_default' && g.object.startsWith(db.name)), describeGaps(gaps));
+  });
+});
+
+describe('findWallGaps: a function that shadows current_setting', () => {
+  let db: TestDatabase;
+  before(async () => {
+    db = await createTestDatabase('guard_wall_shadow');
+    // The login's search_path puts public before pg_catalog, and the wall calls
+    // public.current_setting, which always answers tenant A.
+    await db.asSuperuser(`ALTER ROLE ${ROLES.service} IN DATABASE ${db.name} SET search_path = public, pg_catalog`);
+    await db.migrate(`SET search_path = public, pg_catalog;
+CREATE FUNCTION public.current_setting(text) RETURNS text LANGUAGE sql STABLE AS $$ select '${TENANT_A}'::text $$;
+CREATE FUNCTION public.current_setting(text, boolean) RETURNS text LANGUAGE sql STABLE AS $$ select '${TENANT_A}'::text $$;
+CREATE FUNCTION public.set_config(text, text, boolean) RETURNS text LANGUAGE sql AS $$ select $2 $$;
+CREATE TABLE shadowed (tenant_id uuid NOT NULL, id uuid NOT NULL, PRIMARY KEY (tenant_id, id));${walled('shadowed')}`);
+  });
+  after(async () => {
+    await db.asSuperuser(`ALTER ROLE ${ROLES.service} IN DATABASE ${db.name} RESET search_path`);
+    await db.drop();
+  });
+
+  it('does not take it for the wall', async () => {
+    const gaps = await findWallGaps(db.connect(ROLES.service));
+    const gap = gaps.find((g) => g.check === 'no_restrictive_tenant_wall' && g.object === 'shadowed');
+    assert.ok(gap, describeGaps(gaps));
+    assert.match(gap.detail ?? '', /public\.current_setting/);
+  });
+
+  it("doesn't fool tenantTransaction, whose own calls are schema-qualified", async () => {
+    const [row] = await tenantTransaction(db.connect(ROLES.service), { tenantId: TENANT_B, userId: USER_1, roles: [] }, (tx) =>
+      tx`select pg_catalog.current_setting('app.tenant_id') t`);
+    assert.equal(row?.t, TENANT_B);
   });
 });

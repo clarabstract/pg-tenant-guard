@@ -1,7 +1,7 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Sql } from 'postgres';
-import { tenantTransaction } from '../../src/index.ts';
+import { tenantTransaction, TenantTransactionError } from '../../src/index.ts';
 import { createTestDatabase, ROLES, type TestDatabase } from '../support/cluster.ts';
 import { NOTE_TABLE, PRIVATE_NOTE_TABLE, TENANT_A, TENANT_B, USER_1, USER_2 } from '../support/fixtures.ts';
 
@@ -24,7 +24,7 @@ describe('tenantTransaction against Postgres', () => {
 
   before(async () => {
     db = await createTestDatabase('guard_tx');
-    await db.migrate(NOTE_TABLE + PRIVATE_NOTE_TABLE);
+    await db.migrate(NOTE_TABLE + PRIVATE_NOTE_TABLE + `GRANT INSERT ON colour TO ${ROLES.service};`);
     sql = db.connect(ROLES.service);
     superuser = db.connect(ROLES.superuser);
   });
@@ -166,5 +166,61 @@ describe('tenantTransaction against Postgres', () => {
       }),
     );
     assert.ok(results.every(Boolean));
+  });
+
+  it("refuses a temporary table made in the work, so one tenant's rows can't reach the next transaction on the connection", async () => {
+    await reset();
+    const one = db.connect(ROLES.service, { max: 1 });
+    await assert.rejects(
+      tenantTransaction(one, A, (tx) => tx`create temp table scratch as select body from note`),
+      TenantTransactionError,
+    );
+    assert.equal(await pgCode(tenantTransaction(one, B, (tx) => tx`select body from scratch`)), '42P01', 'rolled back with the transaction');
+  });
+
+  it('refuses to start on a connection that already holds a temporary table', async () => {
+    const one = db.connect(ROLES.service, { max: 1 });
+    await one`create temp table left_over (body text)`;
+    let ran = false;
+    await assert.rejects(
+      tenantTransaction(one, A, async (tx) => {
+        ran = true;
+        return tx`select 1`;
+      }),
+      TenantTransactionError,
+    );
+    assert.equal(ran, false);
+  });
+
+  it('refuses, and rolls back, work that switches to another tenant', async () => {
+    await reset();
+    await assert.rejects(
+      tenantTransaction(sql, A, async (tx) => {
+        await tx`select set_config('app.tenant_id', ${TENANT_B}, true)`;
+        await tx`update note set body = 'taken'`;
+        return tx`select body from note`;
+      }),
+      TenantTransactionError,
+    );
+    const rows = await superuser`select body from note where tenant_id = ${TENANT_B}`;
+    assert.deepEqual(rows.map((r) => r.body), ['b1']);
+  });
+
+  it('refuses, and so undoes, a session-wide setting made in the work', async () => {
+    const one = db.connect(ROLES.service, { max: 1 });
+    await assert.rejects(tenantTransaction(one, A, (tx) => tx`set app.roles = 'ADMIN'`), TenantTransactionError);
+    const [after] = await one`select current_setting('app.roles', true) r`;
+    assert.equal(after?.r ?? '', '');
+  });
+
+  it('reports work that ends its own transaction (the writes after it are not undone)', async () => {
+    await assert.rejects(
+      tenantTransaction(sql, { ...A, readOnly: true }, async (tx) => {
+        await tx.unsafe('commit');
+        await tx`insert into colour values ('escaped')`;
+      }),
+      TenantTransactionError,
+    );
+    await superuser`delete from colour`;
   });
 });
