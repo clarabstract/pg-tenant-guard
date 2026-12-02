@@ -26,8 +26,8 @@ function fakeSql() {
           state = {
             tenant_id: values[1], user_id: values[3], roles: values[5], search_path: values[6],
             session_tenant_id: null, session_user_id: null, session_roles: null,
-            db_role: 'service', login: 'service', read_only: mode === 'read only' ? 'on' : 'off', vxid: '3/7',
-            temp_objects: 0, held_cursors: 0,
+            db_role: 'service', login: 'service', read_only: mode === 'read only' ? 'on' : 'off',
+            xact_start: '1764633600.123456', temp_schema: false, temp_objects: 0, held_cursors: 0,
           };
         }
         return Promise.resolve([state]);
@@ -50,21 +50,42 @@ describe('tenantTransaction, without a database', () => {
     const [setup] = calls[0]!.queries;
     assert.ok(setup);
     assert.equal(ranAfter, 1, 'the settings query is sent before the work');
-    assert.deepEqual(setup.values, [SETTINGS.tenantId, T, SETTINGS.userId, U, SETTINGS.roles, 'CHAT,ADMIN', '"public", pg_catalog, pg_temp']);
+    assert.deepEqual(setup.values, [SETTINGS.tenantId, T, SETTINGS.userId, U, SETTINGS.roles, 'CHAT,ADMIN', 'pg_catalog, "public", pg_temp']);
     assert.equal(setup.text.match(/set_config\(\$\d, \$\d, true\)/g)?.length, 3, 'every set_config is local to the transaction');
     assert.match(setup.text, /set_config\('search_path', \$7, true\)/);
   });
 
-  it('pins the search_path to the schemas given, quoted, then pg_catalog and pg_temp', async () => {
+  it('pins the search_path to pg_catalog, then the schemas given, quoted, then pg_temp', async () => {
     const { sql, calls } = fakeSql();
     await tenantTransaction(sql, { tenantId: T, userId: U, roles: [] }, async () => null, { searchPath: ['app', 'We"ird'] });
-    assert.equal(calls[0]!.queries[0]!.values[6], '"app", "We""ird", pg_catalog, pg_temp');
+    assert.equal(calls[0]!.queries[0]!.values[6], 'pg_catalog, "app", "We""ird", pg_temp');
+  });
+
+  it('reads only cheap session state to open and close: no lock table and no catalog scan when there is no temporary schema', async () => {
+    const { sql, calls } = fakeSql();
+    await tenantTransaction(sql, { tenantId: T, userId: U, roles: [] }, async () => null);
+    const texts = calls[0]!.queries.map((q) => q.text);
+    assert.equal(texts.length, 2, texts.join('\n---\n'));
+    for (const text of texts) {
+      assert.doesNotMatch(text, /pg_locks|pg_lock_status/);
+      assert.doesNotMatch(text, /pg_class|pg_type|pg_proc|pg_default_acl/);
+    }
+  });
+
+  it('counts temporary objects only when the session has a temporary schema', async () => {
+    const { sql, calls } = fakeSql();
+    await tenantTransaction(sql, { tenantId: T, userId: U, roles: [] }, async (tx) => {
+      const [state] = (await (tx as unknown as { unsafe(t: string): Promise<Record<string, unknown>[]> }).unsafe('select')) ?? [];
+      state!['temp_schema'] = true;
+    });
+    const counts = calls[0]!.queries.filter((q) => /pg_default_acl/.test(q.text));
+    assert.equal(counts.length, 1, 'one catalog count, at the close');
   });
 
   for (const [label, searchPath] of [
     ['an empty schema name', ['']],
     ['pg_temp, which is always last', ['pg_temp', 'public']],
-    ['pg_catalog, which always follows the schemas', ['PG_CATALOG']],
+    ['pg_catalog, which is always searched first', ['PG_CATALOG']],
     ['a search path that is not a list', 'public'],
   ] as const) {
     it(`refuses ${label} in searchPath before sending anything`, async () => {
@@ -83,7 +104,7 @@ describe('tenantTransaction, without a database', () => {
       tenantTransaction(sql, { tenantId: T, userId: U, roles: [] }, async (tx) => {
         // The fake answers every later query with this state, as if the work had started another transaction.
         const [state] = (await (tx as unknown as { unsafe(t: string): Promise<Record<string, unknown>[]> }).unsafe('select')) ?? [];
-        state!['vxid'] = '3/8';
+        state!['xact_start'] = '1764633600.123457';
       }),
       TenantTransactionError,
     );

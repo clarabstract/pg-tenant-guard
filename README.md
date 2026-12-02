@@ -17,6 +17,10 @@ walled off by row-level security and that the login can't see past the
 wall. It takes a [postgres.js](https://github.com/porsager/postgres) pool and
 names nothing above it.
 
+It needs PostgreSQL 15 or later (the wall check reports an older server as
+a gap, `server_version_unsupported`, and checks nothing else), and a direct
+or session-pooled connection: see "Connection poolers" below.
+
 ## Usage
 
 ```ts
@@ -25,7 +29,7 @@ import { tenantTransaction, assertTenantWall } from 'pg-tenant-guard';
 
 const sql = postgres(process.env.DATABASE_URL); // a login that owns no tables
 
-await assertTenantWall(sql); // throws TenantWallError naming every gap
+await assertTenantWall(sql, { searchPath: ['public'] }); // throws TenantWallError naming every gap
 
 const rows = await tenantTransaction(
   sql,
@@ -53,12 +57,15 @@ runs read-only and its writes fail.
 `tenantTransaction` opens `BEGIN READ ONLY` or `BEGIN READ WRITE`, sets
 `app.tenant_id`, `app.user_id` and `app.roles` (comma-separated) with
 `set_config(..., true)`, so none of them outlives the transaction, and pins
-`search_path` the same way to the schemas in `searchPath` (default
-`public`, quoted, so taken literally), then `pg_catalog`, then `pg_temp`.
-Whatever `search_path` the connection has, the work's unqualified names are
-looked up there and nowhere else, and a temporary type or table can't stand
-in for a real one. Then it runs the work. It commits when the work resolves
-and rolls back when it throws.
+`search_path` the same way to `pg_catalog`, then the schemas in
+`searchPath` (default `public`, quoted, so taken literally), then
+`pg_temp`. Whatever `search_path` the connection has, the work's unqualified
+names are looked up there and nowhere else, and a temporary type or table
+can't stand in for a real one. `pg_catalog` comes first, where Postgres puts
+it when a path leaves it out, so a function a migration put in the
+service's schema with a built-in's name (`public.lower(text)`) doesn't
+replace the built-in. Then it runs the work. It commits when the work
+resolves and rolls back when it throws.
 
 In the same query that sets the scope it checks the connection, and refuses
 it if it carries a session-level `app.*` setting, runs as a role other than
@@ -70,9 +77,14 @@ exist on a guard's connection.
 
 Before committing it reads the state back and refuses if the three settings,
 the role, the `search_path` or the read-only mode are not the ones it set,
-if it is no longer the same transaction (the backend's virtual transaction
-ID, from `pg_locks`, which SQL can't forge, has changed: the work ran
-`COMMIT` or `ROLLBACK`), or if a temporary object or held cursor exists.
+if it is no longer the same transaction (the transaction's start time, to
+the microsecond, which SQL can't set, has changed: the work ran `COMMIT` or
+`ROLLBACK`), or if a temporary object or held cursor exists.
+
+Both checks read only session state. Temporary objects are counted (in
+every catalog with a namespace) only when the session has a temporary
+schema, which a login without `TEMP` never gets; otherwise there are none to
+count.
 When the work throws, it checks the same where it still can: whether it is
 still the same transaction, or, if the transaction had failed, what the
 connection would carry over once rolled back.
@@ -90,14 +102,16 @@ tenant's setting), `LISTEN`, session advisory locks, and a session
 
 A transaction costs four round trips plus the work's own: `BEGIN`, the
 settings query, the closing check and `COMMIT`; a failed one, one or two
-more. The guard's own SQL is schema-qualified throughout and names no type,
+more; one more each at the start and the end on a session that has a
+temporary schema. The guard's queries are prepared where the pool allows it. The guard's own SQL is schema-qualified throughout and names no type,
 so nothing on the connection's `search_path` can stand in for `set_config`,
 `current_setting` or the catalogs. A scope or `searchPath` that isn't safe
 to set (a tenant that isn't a UUID, a role with a comma, a schema named
 `pg_temp`) is refused before anything is sent.
 
-`findWallGaps(sql, { schemas? })` returns the gaps instead of throwing. Run
-either as the service's own login, outside a transaction. An empty `schemas`
+`findWallGaps(sql, { schemas?, searchPath? })` returns the gaps instead of
+throwing. Run either as the service's own login, outside a transaction, with
+the same `searchPath` the service's transactions use (default `['public']`). An empty `schemas`
 list or a schema that doesn't exist is refused with an error rather than
 checking nothing. The check runs with `pg_catalog` first on the
 `search_path` and `pg_temp` named last (the connection's own path in
@@ -128,7 +142,8 @@ And:
 
 - no view over a tenant table or over any materialized view without
   `security_invoker`, at any depth, and no materialized view over a tenant
-  table;
+  table, at any depth (one built only on global tables is not reported
+  here, though the login still may not read it; see below);
 - no table without `tenant_id` that references a tenant table;
 - no table without `tenant_id` that a tenant table inherits from, at any
   depth: reading the parent returns the children's rows under the parent's
@@ -189,6 +204,26 @@ only those. The winning value must be one of Postgres' spellings of true
 the server's configuration file says `on`, since that can change without the
 database changing. The session the check runs on must also be read-only by
 default, so a connection parameter that turns it off is reported too.
+
+And the login's own `search_path`, as a new session in this database would
+get it from the catalog (the same order as above), must name no schema that
+exists here and isn't in `searchPath`, besides `"$user"`, `pg_catalog` and
+`pg_temp` (`login_search_path_unlisted`): the guard pins the path to
+`searchPath`, so names in such a schema would silently not be found. Pass
+`searchPath` to the service. A path set only by a connection parameter or
+in the server's configuration file is not checked.
+
+## Connection poolers
+
+Connect directly, or through a pooler in session mode. A transaction-mode
+pooler (PgBouncer's `pool_mode = transaction`, a Neon `-pooler` endpoint) is
+not supported: the guard reads and refuses session state (`SET ROLE`,
+session settings, temporary objects, held cursors) that such a pooler moves
+between clients, it prepares its queries, and when it refuses a connection
+it closes that backend. It sends the closing statements (`ROLLBACK; RESET
+ALL; RESET ROLE;` then `pg_terminate_backend` on itself) as one message so
+they reach one backend, but behind a transaction-mode pooler that may not be
+the backend the refused work ran on.
 
 ## What this does not stop
 

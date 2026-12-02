@@ -381,7 +381,7 @@ GRANT SELECT, INSERT ON app.widget TO ${ROLES.service};`);
     const loot = await superuser`select v from scratch.loot`;
     assert.equal(loot.length, 0, 'pg_catalog.lower ran, not scratch.lower');
     const [path] = await tenantTransaction(one, B, (tx) => tx`select current_setting('search_path') p`);
-    assert.equal(path?.p, '"public", pg_catalog, pg_temp');
+    assert.equal(path?.p, 'pg_catalog, "public", pg_temp');
     await superuser.unsafe('drop function scratch.lower(text)');
   });
 
@@ -498,5 +498,62 @@ GRANT SELECT, INSERT ON app.widget TO ${ROLES.service};`);
         and a.atttypid = 'oid'::regtype and (a.attname like '%namespace' or a.attname like '%nspid')
       order by 1, 2`;
     assert.deepEqual(rows.map((r) => [r.catalog, r.col]), TEMP_SCHEMA_CATALOGS.map(([c, n]) => [c, n]));
+  });
+});
+
+describe('tenantTransaction: what the third review found', () => {
+  let db: TestDatabase;
+  let superuser: Sql;
+
+  before(async () => {
+    db = await createTestDatabase('guard_tx_review3');
+    await db.migrate(NOTE_TABLE);
+    superuser = db.connect(ROLES.superuser);
+  });
+  after(async () => {
+    await db.drop();
+  });
+
+  it('runs after a migration grants default privileges for every schema (ALTER DEFAULT PRIVILEGES without IN SCHEMA)', async () => {
+    await db.migrate(`ALTER DEFAULT PRIVILEGES FOR ROLE ${ROLES.owner} GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ${ROLES.service}`);
+    const [acl] = await superuser`select count(*)::int n from pg_default_acl where defaclnamespace = 0`;
+    assert.equal(acl?.n, 1, 'the migration left a pg_default_acl row with no namespace');
+    const one = db.connect(ROLES.service, { max: 1 });
+    const before = await pid(one);
+    for (let i = 0; i < 3; i++) {
+      const rows = await tenantTransaction(one, A, (tx) => tx`select count(*)::int n from note`);
+      assert.equal(rows[0]?.n, 0);
+    }
+    assert.equal(await pid(one), before, 'the connection was kept');
+  });
+
+  it("finds the built-in function before a migration's lookalike in the service's schema", async () => {
+    await db.migrate(`CREATE FUNCTION public.lower(text) RETURNS text LANGUAGE sql IMMUTABLE AS $$ select 'shadowed' $$;
+GRANT EXECUTE ON FUNCTION public.lower(text) TO ${ROLES.service};`);
+    try {
+      const [row] = await tenantTransaction(db.connect(ROLES.service), A, (tx) => tx`select lower('ABC') as v`);
+      assert.equal(row?.v, 'abc');
+    } finally {
+      await db.migrate('DROP FUNCTION public.lower(text)');
+    }
+  });
+
+  it('notices work that ends its transaction and opens another with every setting restored', async () => {
+    const one = db.connect(ROLES.service, { max: 1 });
+    const before = await pid(one);
+    await assert.rejects(
+      tenantTransaction(one, A, (tx) => tx.unsafe(`commit; begin read write;
+        select pg_catalog.set_config('app.tenant_id', '${A.tenantId}', true), pg_catalog.set_config('app.user_id', '${A.userId}', true),
+               pg_catalog.set_config('app.roles', 'MEMBER', true), pg_catalog.set_config('search_path', 'pg_catalog, "public", pg_temp', true);`)),
+      (error: unknown) => error instanceof TenantTransactionError && /no longer the same transaction/.test(error.message) && /not undone/.test(error.message),
+    );
+    assert.notEqual(await pid(one), before, 'the connection was closed');
+  });
+
+  it('says nothing is left undone when the work changed a setting but kept its transaction', async () => {
+    await assert.rejects(
+      tenantTransaction(db.connect(ROLES.service), A, (tx) => tx`select set_config('app.roles', 'ADMIN', true)`),
+      (error: unknown) => error instanceof TenantTransactionError && !/not undone/.test(error.message) && /rolled back/.test(error.message),
+    );
   });
 });

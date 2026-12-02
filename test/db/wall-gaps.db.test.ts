@@ -734,3 +734,88 @@ ALTER ROLE ${offLogin} SET default_transaction_read_only = off;`);
     assert.match(gap?.detail ?? '', /off, set on the login$/, describeGaps(gaps));
   });
 });
+describe('findWallGaps: a login whose own search_path names schemas the service leaves out', () => {
+  let db: TestDatabase;
+  let prefix: string;
+  const role = (name: string) => `${prefix}_${name}`;
+  const NAMES = ['sp_app', 'sp_user', 'sp_here', 'sp_absent', 'sp_quoted'];
+
+  before(async () => {
+    db = await createTestDatabase('guard_wall_search_path');
+    prefix = db.name;
+    await db.migrate(`${NOTE_TABLE}
+CREATE SCHEMA app;
+CREATE SCHEMA "Mixed Case";`);
+    await clusterSql(`
+${NAMES.map((n) => `CREATE ROLE ${role(n)} LOGIN PASSWORD '${role(n)}';`).join('\n')}
+${readOnlyByDefault(...NAMES.map(role))}
+ALTER ROLE ${role('sp_app')} SET search_path = app, public;
+ALTER ROLE ${role('sp_user')} SET search_path = "$user", public, pg_catalog, pg_temp;
+ALTER ROLE ${role('sp_here')} SET search_path = public;
+ALTER ROLE ${role('sp_here')} IN DATABASE ${db.name} SET search_path = public, app;
+ALTER ROLE ${role('sp_absent')} SET search_path = public, not_in_this_database;
+ALTER ROLE ${role('sp_quoted')} SET search_path = "Mixed Case", public;`);
+  });
+  after(async () => {
+    await db.drop();
+    await clusterSql(NAMES.map((n) => `DROP ROLE IF EXISTS ${role(n)};`).join('\n'));
+  });
+
+  async function pathGaps(login: string, options: { searchPath?: readonly string[] } = {}) {
+    return (await findWallGaps(db.connect(login), options)).filter((g) => g.check === 'login_search_path_unlisted');
+  }
+
+  it('finds a schema in the login\'s search_path that searchPath (default public) leaves out', async () => {
+    const gaps = await pathGaps(role('sp_app'));
+    assert.deepEqual(gaps.map((g) => [g.object, g.kind]), [[role('sp_app'), 'login']]);
+    assert.match(gaps[0]!.detail ?? '', /app/);
+    assert.match(gaps[0]!.message, /searchPath/);
+  });
+
+  it('finds nothing once searchPath names it', async () => {
+    assert.deepEqual(await pathGaps(role('sp_app'), { searchPath: ['app', 'public'] }), []);
+  });
+
+  it('ignores "$user", pg_catalog and pg_temp', async () => {
+    assert.deepEqual(await pathGaps(role('sp_user')), []);
+  });
+
+  it('takes the setting for this database over the login\'s own', async () => {
+    const gaps = await pathGaps(role('sp_here'));
+    assert.equal(gaps.length, 1);
+    assert.match(gaps[0]!.detail ?? '', /app.*set on the login in this database/);
+  });
+
+  it('ignores a schema that does not exist in this database', async () => {
+    assert.deepEqual(await pathGaps(role('sp_absent')), []);
+  });
+
+  it('reads quoted names as written', async () => {
+    assert.equal((await pathGaps(role('sp_quoted'))).length, 1);
+    assert.deepEqual(await pathGaps(role('sp_quoted'), { searchPath: ['Mixed Case', 'public'] }), []);
+  });
+
+  it('finds nothing for the plain service login', async () => {
+    assert.deepEqual(await pathGaps(ROLES.service), []);
+  });
+});
+
+describe('findWallGaps: a materialized view over a global materialized view', () => {
+  let db: TestDatabase;
+  before(async () => {
+    db = await createTestDatabase('guard_wall_global_mv');
+    await db.migrate(`${NOTE_TABLE}
+CREATE MATERIALIZED VIEW colour_mv AS SELECT code FROM colour;
+CREATE MATERIALIZED VIEW colour_mv_2 AS SELECT code FROM colour_mv;
+CREATE MATERIALIZED VIEW note_mv AS SELECT body FROM note WITH NO DATA;
+CREATE MATERIALIZED VIEW note_mv_2 AS SELECT body FROM note_mv WITH NO DATA;`);
+  });
+  after(async () => {
+    await db.drop();
+  });
+
+  it('reports only those that keep tenant rows', async () => {
+    const gaps = await findWallGaps(db.connect(ROLES.service));
+    assert.deepEqual(gaps.filter((g) => g.check === 'materialized_view_over_tenant_table').map((g) => g.object), ['note_mv', 'note_mv_2']);
+  });
+});

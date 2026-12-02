@@ -1,4 +1,5 @@
-import type { Sql } from 'postgres';
+import type { Sql, TransactionSql } from 'postgres';
+import { serviceSchemas } from './tenant-transaction.ts';
 
 /** One way the tenant wall could be seen past or switched off. */
 export interface WallGap {
@@ -7,7 +8,7 @@ export interface WallGap {
   /**
    * `login` when it's about the login the check ran as or a role it can
    * become; `table` for anything else in the database (tables, views,
-   * functions, rules, foreign servers).
+   * functions, rules, foreign servers, the server's version).
    */
   kind: 'table' | 'login';
   /** The table, constraint, view or role it concerns. */
@@ -36,7 +37,8 @@ const CHECK_TEXT = {
     "a table with no tenant_id is an inheritance parent of a tenant table, so reading it returns every tenant's rows",
   view_without_security_invoker:
     "a view over a tenant table or a materialized view runs with its owner's rights (no security_invoker)",
-  materialized_view_over_tenant_table: 'a materialized view keeps tenant rows outside row-level security',
+  materialized_view_over_tenant_table:
+    'a materialized view built over a tenant table, directly or through other views, keeps tenant rows outside row-level security',
   rule_over_tenant_table:
     'a rule runs with the rights of a role that skips row-level security or may read a materialized view, so its actions can reach any tenant',
   security_definer_function:
@@ -73,6 +75,9 @@ const CHECK_TEXT = {
     "a new session of the login in this database would not be read-only by default, so SQL it runs outside a transaction the guard opened can write (ALTER ROLE <login> SET default_transaction_read_only = on)",
   session_not_read_only_by_default:
     'this session is not read-only by default (a connection parameter or SET may have changed it), so SQL it runs outside a transaction the guard opened can write',
+  login_search_path_unlisted:
+    "the login's own search_path names a schema the service's searchPath leaves out; each transaction pins search_path to searchPath, so names there would not be found: pass searchPath",
+  server_version_unsupported: 'the guard needs PostgreSQL 15 or later, and this server is older; nothing else was checked',
 } as const;
 
 const LOGIN_CHECKS = new Set<string>([
@@ -95,7 +100,34 @@ const LOGIN_CHECKS = new Set<string>([
   'session_has_app_setting',
   'login_not_read_only_by_default',
   'session_not_read_only_by_default',
+  'login_search_path_unlisted',
 ]);
+
+/** The oldest server the guard runs on, as `server_version_num`: 15 (`pg_publication_namespace`, `security_invoker` views). */
+export const MIN_SERVER_VERSION_NUM = 150000;
+
+// What a setting of the login's would be in a new session in this database,
+// from the catalog only, one row per candidate with its rank. Postgres
+// applies, most specific first: the login in this database, the login, this
+// database, then ALTER ROLE ALL. Only the login's own settings count (not
+// those of roles it belongs to), as at login. A value from the server's
+// configuration file is not counted: it can change without the service's
+// database changing.
+function loginDefaultSql(setting: string): string {
+  return `
+  select case when s.setdatabase <> 0 and s.setrole <> 0 then 1 when s.setrole <> 0 then 2 when s.setdatabase <> 0 then 3 else 4 end as rank,
+         substr(c, strpos(c, '=') + 1) as value,
+         case when s.setdatabase <> 0 and s.setrole <> 0 then 'set on the login in this database'
+              when s.setrole <> 0 then 'set on the login'
+              when s.setdatabase <> 0 then 'set on this database'
+              else 'set on all roles' end as source
+  from pg_db_role_setting s cross join lateral unnest(s.setconfig) c
+  where (s.setrole = 0 or s.setrole = (select r.oid from pg_roles r where r.rolname = session_user))
+    and (s.setdatabase = 0 or s.setdatabase = (select d.oid from pg_database d where d.datname = current_database()))
+    and lower(split_part(c, '=', 1)) = '${setting}'`;
+}
+
+const LOGIN_SEARCH_PATH_SQL = `select value, source from (${loginDefaultSql('search_path')}) d order by rank limit 1`;
 
 /** The policy text Postgres prints for the one accepted wall, via `pg_get_expr`. */
 export const WALL_EXPRESSION = "(tenant_id = (current_setting('app.tenant_id'::text))::uuid)";
@@ -175,6 +207,13 @@ over_tenant (view_oid) as (
   union
   select vd.view_oid from view_dep vd join over_tenant o on vd.base_oid = o.view_oid
 ),
+-- Views and materialized views that reach a tenant table, at any depth: the
+-- ones whose rows are tenant rows.
+reaches_tenant (view_oid) as (
+  select view_oid from view_dep where base_oid in (select oid from tenant_table)
+  union
+  select vd.view_oid from view_dep vd join reaches_tenant r on vd.base_oid = r.view_oid
+),
 ancestor (oid, tenant_oid) as (
   select i.inhparent, i.inhrelid from pg_inherits i where i.inhrelid in (select oid from tenant_table)
   union
@@ -245,22 +284,8 @@ power (oid, what, object) as (
   from candidate c join pg_class m on m.relkind = 'm' and has_table_privilege(c.oid, m.oid, 'SELECT')
 ),
 -- The default_transaction_read_only a new session of the login gets in this
--- database, from the catalog only. Postgres applies, most specific first: the
--- login in this database, the login, this database, then ALTER ROLE ALL. Only
--- the login's own settings count (not those of roles it belongs to), as at
--- login. A value from the server's configuration file is not counted: it can
--- change without the service's database changing.
-read_only_default (rank, value, source) as (
-  select case when s.setdatabase <> 0 and s.setrole <> 0 then 1 when s.setrole <> 0 then 2 when s.setdatabase <> 0 then 3 else 4 end,
-         substr(c, strpos(c, '=') + 1),
-         case when s.setdatabase <> 0 and s.setrole <> 0 then 'set on the login in this database'
-              when s.setrole <> 0 then 'set on the login'
-              when s.setdatabase <> 0 then 'set on this database'
-              else 'set on all roles' end
-  from pg_db_role_setting s cross join lateral unnest(s.setconfig) c
-  where (s.setrole = 0 or s.setrole = (select r.oid from pg_roles r where r.rolname = session_user))
-    and (s.setdatabase = 0 or s.setdatabase = (select d.oid from pg_database d where d.datname = current_database()))
-    and lower(split_part(c, '=', 1)) = 'default_transaction_read_only'
+-- database (see loginDefaultSql).
+read_only_default (rank, value, source) as (${loginDefaultSql('default_transaction_read_only')}
 ),
 effective_read_only (value, source) as (
   select value, source from read_only_default order by rank limit 1
@@ -330,7 +355,7 @@ problem (check_name, object, detail) as (
     and coalesce((select lower(option_value) in ('true', 'on', 'yes', '1', 't', 'y') from pg_options_to_table(v.reloptions) where option_name = 'security_invoker'), false) = false
   union all
   select 'materialized_view_over_tenant_table', v.oid::regclass::text, null
-  from pg_class v where v.oid in (select view_oid from over_tenant) and v.relkind = 'm'
+  from pg_class v where v.oid in (select view_oid from reaches_tenant) and v.relkind = 'm'
   union all
   -- A rule's actions are checked against its table owner's rights for the
   -- relations they name (functions they call run as the caller), so what
@@ -420,7 +445,54 @@ export interface WallCheckOptions {
    * database of its own.
    */
   schemas?: readonly string[];
+  /**
+   * The `searchPath` the service's transactions use (see
+   * `TenantTransactionOptions`), default `['public']`. The login's own
+   * `search_path` must name no schema outside it (besides `"$user"`,
+   * `pg_catalog` and `pg_temp`), since the guard pins the path to it.
+   */
+  searchPath?: readonly string[];
 }
+
+/**
+ * The schema names in a `search_path` value, read as Postgres reads one: a
+ * comma-separated list, each name trimmed, a quoted name taken as written
+ * (`""` for a quote), an unquoted one folded to lower case.
+ */
+export function parseSearchPath(text: string): string[] {
+  const names: string[] = [];
+  let i = 0;
+  const space = (c: string | undefined) => c !== undefined && /\s/.test(c);
+  while (i < text.length) {
+    while (space(text[i])) i++;
+    if (i >= text.length) break;
+    let name = '';
+    if (text[i] === '"') {
+      i++;
+      while (i < text.length) {
+        if (text[i] === '"') {
+          if (text[i + 1] === '"') {
+            name += '"';
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        name += text[i++];
+      }
+    } else {
+      while (i < text.length && text[i] !== ',' && !space(text[i])) name += text[i++];
+      name = name.replace(/[A-Z]/g, (c) => c.toLowerCase());
+    }
+    while (space(text[i])) i++;
+    if (text[i] === ',') i++;
+    if (name !== '') names.push(name);
+  }
+  return names;
+}
+
+const PATH_NAMES_ALWAYS_ALLOWED = new Set(['$user', 'pg_catalog', 'pg_temp']);
 
 /**
  * Lists every gap in the tenant wall that the catalog shows, for the tables
@@ -431,7 +503,14 @@ export interface WallCheckOptions {
 export async function findWallGaps(sql: Sql, options: WallCheckOptions = {}): Promise<WallGap[]> {
   const schemas = options.schemas ? [...options.schemas] : null;
   if (schemas && schemas.length === 0) throw new Error('schemas must name at least one schema; leave it out to check them all');
+  const servicePath = serviceSchemas(options.searchPath);
   const rows = await sql.begin('read only', async (tx) => {
+    // Before anything else, since the checks below assume what 15 has.
+    const [server] = await tx<{ num: number; version: string }[]>`
+      select pg_catalog.current_setting('server_version_num')::int as num, pg_catalog.current_setting('server_version') as version`;
+    if (!server || server.num < MIN_SERVER_VERSION_NUM) {
+      return [{ check_name: 'server_version_unsupported', object: server?.version ?? 'unknown', detail: null }];
+    }
     // pg_catalog first, so a function, operator or type of the same name in
     // another schema is printed schema-qualified and can't pass for the wall,
     // and pg_temp named last, since otherwise it is searched before
@@ -445,7 +524,8 @@ export async function findWallGaps(sql: Sql, options: WallCheckOptions = {}): Pr
         select name from unnest(${schemas}::text[]) name where not exists (select 1 from pg_namespace where nspname = name)`;
       if (missing.length > 0) throw new Error(`No such schema to check: ${missing.map((m) => m.name).join(', ')}`);
     }
-    return tx.unsafe<{ check_name: string; object: string; detail: string | null }[]>(WALL_GAPS_SQL, [schemas as never]);
+    const found = await tx.unsafe<{ check_name: string; object: string; detail: string | null }[]>(WALL_GAPS_SQL, [schemas as never]);
+    return [...found, ...(await searchPathGaps(tx, servicePath))];
   });
   return rows.map((row) => {
     const check = row.check_name as WallCheck;
@@ -454,6 +534,30 @@ export async function findWallGaps(sql: Sql, options: WallCheckOptions = {}): Pr
     const message = `${row.object}: ${CHECK_TEXT[check]}${detail ? ` (${detail})` : ''}`;
     return { check, kind, object: row.object, detail, message };
   });
+}
+
+/**
+ * The login's own search_path, as a new session in this database would get
+ * it from the catalog, against the service's: a schema it names that exists
+ * here but isn't in the service's path would silently drop out when a
+ * transaction pins the path.
+ */
+async function searchPathGaps(tx: TransactionSql, servicePath: readonly string[]) {
+  const [configured] = await tx.unsafe<{ value: string; source: string }[]>(LOGIN_SEARCH_PATH_SQL);
+  if (!configured) return [];
+  const left = parseSearchPath(configured.value).filter((name) => !PATH_NAMES_ALWAYS_ALLOWED.has(name) && !servicePath.includes(name));
+  if (left.length === 0) return [];
+  const existing = await tx<{ name: string }[]>`select nspname::text as name from pg_namespace where nspname = any (${left}::text[])`;
+  const missing = left.filter((name) => existing.some((e) => e.name === name));
+  if (missing.length === 0) return [];
+  const [login] = await tx<{ name: string }[]>`select session_user::text as name`;
+  return [
+    {
+      check_name: 'login_search_path_unlisted',
+      object: login!.name,
+      detail: `${missing.join(', ')}; search_path ${configured.value}, ${configured.source}`,
+    },
+  ];
 }
 
 /** Thrown by `assertTenantWall` when the wall has any gap. */
