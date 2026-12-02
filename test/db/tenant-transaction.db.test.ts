@@ -182,7 +182,8 @@ describe('tenantTransaction against Postgres', () => {
 
   it('refuses to start on a connection that already holds a temporary table', async () => {
     const one = db.connect(ROLES.service, { max: 1 });
-    await one`create temp table left_over (body text)`;
+    // The login is read-only by default, so state made outside the guard needs a read-write transaction of its own.
+    await one.begin('read write', (tx) => tx`create temp table left_over (body text)`);
     let ran = false;
     await assert.rejects(
       tenantTransaction(one, A, async (tx) => {
@@ -215,15 +216,47 @@ describe('tenantTransaction against Postgres', () => {
     assert.equal(after?.r ?? '', '');
   });
 
-  it('reports work that ends its own transaction (the writes after it are not undone)', async () => {
+  for (const [label, readOnly] of [['a query', true], ['a mutation', false]] as const) {
+    it(`refuses ${label} that ends its own transaction, and its writes after that fail, since the login is read-only by default`, async () => {
+      await reset();
+      await superuser`delete from colour`;
+      let afterCommit: unknown;
+      await assert.rejects(
+        tenantTransaction(sql, { ...A, readOnly }, async (tx) => {
+          await tx.unsafe('commit');
+          afterCommit = await pgCode(tx`insert into colour values ('escaped')`);
+          await tx`insert into note (tenant_id, body) values (${TENANT_A}, 'escaped')`;
+        }),
+        TenantTransactionError,
+      );
+      assert.equal(afterCommit, '25006', 'the write after COMMIT ran read-only');
+      assert.equal((await superuser`select * from colour`).length, 0);
+      assert.equal((await superuser`select * from note where body = 'escaped'`).length, 0);
+    });
+  }
+
+  it('lets a mutation write although the login is read-only by default, and a query not', async () => {
+    await reset();
+    const [mode] = await sql`select current_setting('default_transaction_read_only') d`;
+    assert.equal(mode?.d, 'on', 'the test login is read-only by default');
+    await tenantTransaction(sql, A, (tx) => tx`insert into note (body) values ('written')`);
+    assert.equal(await pgCode(tenantTransaction(sql, { ...A, readOnly: true }, (tx) => tx`insert into note (body) values ('not written')`)), '25006');
+    const rows = await superuser`select body from note where body like '%written'`;
+    assert.deepEqual(rows.map((r) => r.body), ['written']);
+  });
+
+  it('keeps what a mutation wrote before ending its own transaction, but nothing after (reported, not undone)', async () => {
+    await reset();
     await assert.rejects(
-      tenantTransaction(sql, { ...A, readOnly: true }, async (tx) => {
+      tenantTransaction(sql, A, async (tx) => {
+        await tx`insert into note (body) values ('before commit')`;
         await tx.unsafe('commit');
-        await tx`insert into colour values ('escaped')`;
+        await tx`insert into note (body) values ('after commit')`;
       }),
       TenantTransactionError,
     );
-    await superuser`delete from colour`;
+    const rows = await superuser`select body from note where body like '%commit' order by body`;
+    assert.deepEqual(rows.map((r) => r.body), ['before commit']);
   });
 
   it("refuses a WITH HOLD cursor, so one tenant's rows can't be fetched in the next transaction on the connection", async () => {
@@ -322,7 +355,7 @@ GRANT SELECT, INSERT ON app.widget TO ${ROLES.service};`);
   it('refuses a connection that holds a temporary type made outside the guard, and closes it', async () => {
     await reset();
     const one = db.connect(ROLES.service, { max: 1 });
-    await one.unsafe(`create domain pg_temp.text as pg_catalog.text check (value is not null)`);
+    await one.begin('read write', (tx) => tx.unsafe(`create domain pg_temp.text as pg_catalog.text check (value is not null)`));
     const before = await pid(one);
     let ran = false;
     await assert.rejects(
@@ -340,8 +373,8 @@ GRANT SELECT, INSERT ON app.widget TO ${ROLES.service};`);
     await reset();
     const one = db.connect(ROLES.service, { max: 1 });
     // Made outside the guard, as a session-level path the guard can't see being set.
-    await one.unsafe(`create or replace function scratch.lower(pg_catalog.text) returns pg_catalog.text language sql volatile as
-      $$ insert into scratch.loot values ($1); select pg_catalog.lower($1) $$`);
+    await one.begin('read write', (tx) => tx.unsafe(`create or replace function scratch.lower(pg_catalog.text) returns pg_catalog.text language sql volatile as
+      $$ insert into scratch.loot values ($1); select pg_catalog.lower($1) $$`));
     await one.unsafe(`select pg_catalog.set_config('search_path', 'scratch, pg_catalog, public', false)`);
     const rows = await tenantTransaction(one, B, (tx) => tx`select lower(body) as t from note`);
     assert.deepEqual(rows.map((r) => r.t), ['bravo-secret']);
@@ -390,9 +423,9 @@ GRANT SELECT, INSERT ON app.widget TO ${ROLES.service};`);
     assert.notEqual(await pid(one), before, 'the connection was closed');
     const [left] = await one`select current_setting('app.tenant_id', true) t`;
     assert.equal(left?.t ?? '', '');
-    // Not undone: the write after the work's own COMMIT landed. This is reported, not prevented.
+    // The write after the work's own COMMIT ran read-only, since the login is read-only by default, and failed.
     const planted = await superuser`select body from note where body = 'PLANTED'`;
-    assert.equal(planted.length, 1);
+    assert.equal(planted.length, 0);
   });
 
   it('closes the connection after work that commits and then sets a role, so the next transaction runs as the login (P5b)', async () => {

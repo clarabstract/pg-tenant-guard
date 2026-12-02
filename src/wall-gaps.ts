@@ -69,6 +69,10 @@ const CHECK_TEXT = {
     "the login belongs to pg_read_all_stats (pg_monitor includes it), so it can read every session's query text and more",
   login_has_app_setting_default: 'an app.* setting has a default that applies to the login, which would stand in for a missing one',
   session_has_app_setting: 'the session already has an app.* setting outside any transaction, which would stand in for a missing one',
+  login_not_read_only_by_default:
+    "a new session of the login in this database would not be read-only by default, so SQL it runs outside a transaction the guard opened can write (ALTER ROLE <login> SET default_transaction_read_only = on)",
+  session_not_read_only_by_default:
+    'this session is not read-only by default (a connection parameter or SET may have changed it), so SQL it runs outside a transaction the guard opened can write',
 } as const;
 
 const LOGIN_CHECKS = new Set<string>([
@@ -89,6 +93,8 @@ const LOGIN_CHECKS = new Set<string>([
   'login_can_read_all_stats',
   'login_has_app_setting_default',
   'session_has_app_setting',
+  'login_not_read_only_by_default',
+  'session_not_read_only_by_default',
 ]);
 
 /** The policy text Postgres prints for the one accepted wall, via `pg_get_expr`. */
@@ -238,6 +244,27 @@ power (oid, what, object) as (
   select c.oid, 'read_materialized_view', m.oid::regclass::text
   from candidate c join pg_class m on m.relkind = 'm' and has_table_privilege(c.oid, m.oid, 'SELECT')
 ),
+-- The default_transaction_read_only a new session of the login gets in this
+-- database, from the catalog only. Postgres applies, most specific first: the
+-- login in this database, the login, this database, then ALTER ROLE ALL. Only
+-- the login's own settings count (not those of roles it belongs to), as at
+-- login. A value from the server's configuration file is not counted: it can
+-- change without the service's database changing.
+read_only_default (rank, value, source) as (
+  select case when s.setdatabase <> 0 and s.setrole <> 0 then 1 when s.setrole <> 0 then 2 when s.setdatabase <> 0 then 3 else 4 end,
+         substr(c, strpos(c, '=') + 1),
+         case when s.setdatabase <> 0 and s.setrole <> 0 then 'set on the login in this database'
+              when s.setrole <> 0 then 'set on the login'
+              when s.setdatabase <> 0 then 'set on this database'
+              else 'set on all roles' end
+  from pg_db_role_setting s cross join lateral unnest(s.setconfig) c
+  where (s.setrole = 0 or s.setrole = (select r.oid from pg_roles r where r.rolname = session_user))
+    and (s.setdatabase = 0 or s.setdatabase = (select d.oid from pg_database d where d.datname = current_database()))
+    and lower(split_part(c, '=', 1)) = 'default_transaction_read_only'
+),
+effective_read_only (value, source) as (
+  select value, source from read_only_default order by rank limit 1
+),
 -- Login gaps that name an object, with the roles the login can become that have it.
 login_power (what, object, roles) as (
   select p.what, p.object, string_agg(distinct r.rolname, ',' order by r.rolname)
@@ -374,6 +401,14 @@ problem (check_name, object, detail) as (
   select 'session_has_app_setting', setting, current_setting(setting, true)
   from unnest(array['app.tenant_id', 'app.user_id', 'app.roles']) setting
   where coalesce(current_setting(setting, true), '') <> ''
+  union all
+  -- Postgres' boolean spellings of true (any case, unique prefixes); anything else, or no setting, is a gap.
+  select 'login_not_read_only_by_default', session_user::text,
+         coalesce((select format('%s, %s', value, source) from effective_read_only), 'not set on the login or the database')
+  where not coalesce((select lower(btrim(value)) in ('on', 't', 'tr', 'tru', 'true', 'y', 'ye', 'yes', '1') from effective_read_only), false)
+  union all
+  select 'session_not_read_only_by_default', session_user::text, current_setting('default_transaction_read_only')
+  where current_setting('default_transaction_read_only') <> 'on'
 )
 select check_name, object, detail from problem order by check_name, object
 `;

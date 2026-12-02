@@ -1,7 +1,7 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { findWallGaps, assertTenantWall, TenantWallError, tenantTransaction, type WallGap } from '../../src/index.ts';
-import { createTestDatabase, clusterSql, ROLES, type TestDatabase } from '../support/cluster.ts';
+import { createTestDatabase, clusterSql, readOnlyByDefault, ROLES, type TestDatabase } from '../support/cluster.ts';
 import { NOTE_TABLE, PRIVATE_NOTE_TABLE, TENANT_A, TENANT_B, USER_1 } from '../support/fixtures.ts';
 
 const TENANT = "current_setting('app.tenant_id')::uuid";
@@ -258,6 +258,7 @@ CREATE ROLE ${role('importer')} LOGIN PASSWORD '${role('importer')}' NOINHERIT I
 CREATE ROLE ${role('triggerer')} LOGIN PASSWORD '${role('triggerer')}';
 CREATE ROLE ${role('referencer')} LOGIN PASSWORD '${role('referencer')}';
 CREATE ROLE ${role('schema_owner')} LOGIN PASSWORD '${role('schema_owner')}';
+${readOnlyByDefault(...['bypass', 'in_owner', 'in_privileged', 'defaulted', 'in_group', 'upper_default', 'truncator', 'programs', 'in_truncate_group', 'reader', 'importer', 'triggerer', 'referencer', 'schema_owner'].map(role))}
 `);
     await db.migrate(`GRANT TRUNCATE ON note TO ${role('truncator')};
 GRANT TRUNCATE ON note TO ${role('truncate_group')};
@@ -445,7 +446,8 @@ CREATE ROLE ${role('monitor')} LOGIN PASSWORD '${role('monitor')}' IN ROLE pg_mo
 CREATE ROLE ${role('creator')} LOGIN PASSWORD '${role('creator')}';
 CREATE ROLE ${role('mv_reader')} LOGIN PASSWORD '${role('mv_reader')}';
 CREATE ROLE ${role('col_referencer')} LOGIN PASSWORD '${role('col_referencer')}';
-CREATE ROLE ${role('temp_user')} LOGIN PASSWORD '${role('temp_user')}';`);
+CREATE ROLE ${role('temp_user')} LOGIN PASSWORD '${role('temp_user')}';
+${readOnlyByDefault(...['stats', 'monitor', 'creator', 'mv_reader', 'col_referencer', 'temp_user'].map(role))}`);
     await db.asSuperuser(`
 -- P4: definer-rights code owned by ordinary roles that can empty a tenant table or read its file.
 GRANT TRUNCATE ON note TO ${role('janitor')};
@@ -556,8 +558,10 @@ ALTER TABLE note NO FORCE ROW LEVEL SECURITY;`);
 
   it('is not blinded by it', async () => {
     const one = db.connect(ROLES.service, { max: 1 });
-    await one.unsafe(`create temp view pg_class as select * from pg_catalog.pg_class where relname <> 'note'`);
-    await one.unsafe(`create temp view pg_roles as select * from pg_catalog.pg_roles where false`);
+    await one.begin('read write', async (tx) => {
+      await tx.unsafe(`create temp view pg_class as select * from pg_catalog.pg_class where relname <> 'note'`);
+      await tx.unsafe(`create temp view pg_roles as select * from pg_catalog.pg_roles where false`);
+    });
     const gaps = await findWallGaps(one);
     assert.ok(has(gaps, 'rls_not_forced', 'note'), describeGaps(gaps));
     assert.ok(gaps.some((g) => g.check === 'login_can_create_temp_objects'), describeGaps(gaps));
@@ -626,5 +630,107 @@ CREATE USER MAPPING FOR ${ROLES.service} SERVER elsewhere OPTIONS (user 'postgre
   it('reports nothing about the walled tables', () => {
     const wrong = gaps.filter((g) => g.object === 'note' || g.object === 't_partitioned');
     assert.deepEqual(wrong, []);
+  });
+});
+
+describe('findWallGaps: a login that is not read-only by default', () => {
+  let db: TestDatabase;
+  let prefix: string;
+  const role = (name: string) => `${prefix}_${name}`;
+  const NAMES = ['ro_none', 'ro_role', 'ro_off_here', 'ro_member', 'ro_group', 'ro_spelt_true', 'ro_spelt_yes', 'ro_spelt_off', 'ro_other_db'];
+
+  before(async () => {
+    db = await createTestDatabase('guard_wall_readonly');
+    prefix = db.name;
+    await db.migrate(NOTE_TABLE);
+    await clusterSql(`
+${NAMES.filter((n) => n !== 'ro_group').map((n) => `CREATE ROLE ${role(n)} LOGIN PASSWORD '${role(n)}';`).join('\n')}
+CREATE ROLE ${role('ro_group')} NOLOGIN;
+GRANT ${role('ro_group')} TO ${role('ro_member')};
+ALTER ROLE ${role('ro_group')} SET default_transaction_read_only = on;
+ALTER ROLE ${role('ro_role')} SET default_transaction_read_only = on;
+ALTER ROLE ${role('ro_off_here')} SET default_transaction_read_only = on;
+ALTER ROLE ${role('ro_off_here')} IN DATABASE ${db.name} SET default_transaction_read_only = off;
+ALTER ROLE ${role('ro_spelt_true')} SET default_transaction_read_only = 'TRUE';
+ALTER ROLE ${role('ro_spelt_yes')} SET default_transaction_read_only = yes;
+ALTER ROLE ${role('ro_spelt_off')} SET default_transaction_read_only = 'of';
+ALTER ROLE ${role('ro_other_db')} IN DATABASE postgres SET default_transaction_read_only = on;`);
+  });
+  after(async () => {
+    await db.drop();
+    await clusterSql(NAMES.map((n) => `DROP ROLE IF EXISTS ${role(n)};`).join('\n'));
+  });
+
+  async function readOnlyGaps(login: string, options = {}) {
+    const gaps = await findWallGaps(db.connect(login, options));
+    return gaps.filter((g) => g.check.includes('read_only')).map((g) => [g.check, g.object]);
+  }
+
+  it('finds a login with no read-only default anywhere', async () => {
+    assert.deepEqual(await readOnlyGaps(role('ro_none')), [
+      ['login_not_read_only_by_default', role('ro_none')],
+      ['session_not_read_only_by_default', role('ro_none')],
+    ]);
+  });
+
+  it('finds nothing for a login made read-only by ALTER ROLE ... SET', async () => {
+    assert.deepEqual(await readOnlyGaps(role('ro_role')), []);
+  });
+
+  it('finds a login whose setting in this database turns it off again, since that one wins', async () => {
+    const gaps = (await findWallGaps(db.connect(role('ro_off_here')))).filter((g) => g.check === 'login_not_read_only_by_default');
+    assert.equal(gaps.length, 1);
+    assert.match(gaps[0]!.detail ?? '', /off, set on the login in this database/);
+  });
+
+  it("finds a login read-only only through a role it belongs to, whose settings don't apply at login", async () => {
+    assert.deepEqual((await readOnlyGaps(role('ro_member'))).map(([c]) => c), ['login_not_read_only_by_default', 'session_not_read_only_by_default']);
+  });
+
+  it('reads any spelling of true Postgres takes, and no other', async () => {
+    assert.deepEqual(await readOnlyGaps(role('ro_spelt_true')), []);
+    assert.deepEqual(await readOnlyGaps(role('ro_spelt_yes')), []);
+    assert.deepEqual((await readOnlyGaps(role('ro_spelt_off'))).map(([c]) => c), ['login_not_read_only_by_default', 'session_not_read_only_by_default']);
+  });
+
+  it('finds a login read-only in another database only', async () => {
+    assert.deepEqual((await readOnlyGaps(role('ro_other_db'))).map(([c]) => c), ['login_not_read_only_by_default', 'session_not_read_only_by_default']);
+  });
+
+  it('finds a session whose connection turned the default off', async () => {
+    assert.deepEqual(await readOnlyGaps(ROLES.service, { connection: { default_transaction_read_only: 'off' } }), [
+      ['session_not_read_only_by_default', ROLES.service],
+    ]);
+  });
+});
+
+describe('findWallGaps: a read-only default set on the database', () => {
+  let db: TestDatabase;
+  let login: string;
+  let offLogin: string;
+  before(async () => {
+    db = await createTestDatabase('guard_wall_readonly_db');
+    login = `${db.name}_plain`;
+    offLogin = `${db.name}_off`;
+    await db.migrate(NOTE_TABLE);
+    await clusterSql(`CREATE ROLE ${login} LOGIN PASSWORD '${login}';
+CREATE ROLE ${offLogin} LOGIN PASSWORD '${offLogin}';
+ALTER ROLE ${offLogin} SET default_transaction_read_only = off;`);
+    await db.asSuperuser(`ALTER DATABASE ${db.name} SET default_transaction_read_only = on`);
+  });
+  after(async () => {
+    await db.drop();
+    await clusterSql(`DROP ROLE IF EXISTS ${login}; DROP ROLE IF EXISTS ${offLogin};`);
+  });
+
+  it('counts it for a login with no setting of its own', async () => {
+    const gaps = await findWallGaps(db.connect(login));
+    assert.deepEqual(gaps.filter((g) => g.check.includes('read_only')), [], describeGaps(gaps));
+  });
+
+  it("doesn't count it for a login whose own setting turns it off", async () => {
+    const gaps = await findWallGaps(db.connect(offLogin));
+    const gap = gaps.find((g) => g.check === 'login_not_read_only_by_default');
+    assert.match(gap?.detail ?? '', /off, set on the login$/, describeGaps(gaps));
   });
 });

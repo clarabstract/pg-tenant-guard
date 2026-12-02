@@ -35,10 +35,20 @@ const rows = await tenantTransaction(
 );
 ```
 
-The database needs one thing beyond the tables and policies: `TEMP` is
-granted to `PUBLIC` by default, and the wall check reports it, so a
-migration must run `REVOKE TEMPORARY ON DATABASE <db> FROM PUBLIC` (and
-grant it to no role the login can become).
+The database needs two things beyond the tables, policies and grants, and
+the wall check reports both when they're missing:
+
+```sql
+-- TEMP is granted to PUBLIC by default; grant it to no role the login can become.
+REVOKE TEMPORARY ON DATABASE <db> FROM PUBLIC;
+-- Nothing the login runs outside a transaction the guard opened can write.
+ALTER ROLE <service_login> SET default_transaction_read_only = on;
+```
+
+The guard opens every transaction `READ WRITE` or `READ ONLY` explicitly, so
+a mutation still writes. What the login runs anywhere else, including SQL a
+handler sends after ending the guard's transaction with its own `COMMIT`,
+runs read-only and its writes fail.
 
 `tenantTransaction` opens `BEGIN READ ONLY` or `BEGIN READ WRITE`, sets
 `app.tenant_id`, `app.user_id` and `app.roles` (comma-separated) with
@@ -168,13 +178,27 @@ The login also must not have an `app.*` default from
 `ALTER ROLE`/`ALTER DATABASE` (names matched case-insensitively), and its
 session must not already carry an `app.*` setting.
 
+And the login must be read-only by default. The check works out the
+`default_transaction_read_only` a new session of the login in this database
+would get, from the catalog, the way Postgres does at login: a setting on
+the login in this database wins over one on the login, which wins over one
+on the database, which wins over `ALTER ROLE ALL`. Only the login's own
+settings count, not those of roles it belongs to, since Postgres applies
+only those. The winning value must be one of Postgres' spellings of true
+(`on`, `true`, `yes`, `1`, any case); no setting at all is a gap, even if
+the server's configuration file says `on`, since that can change without the
+database changing. The session the check runs on must also be read-only by
+default, so a connection parameter that turns it off is reported too.
+
 ## What this does not stop
 
-- **Handler SQL that ends the transaction.** Work that runs `COMMIT` and
-  then writes, even in a read-only transaction, gets its write committed.
-  The guard sees that the transaction changed, throws
-  `TenantTransactionError` and closes the connection, but can't undo the
-  write. Handlers are trusted not to issue transaction control.
+- **What a mutation wrote before ending its own transaction.** Work that
+  runs `COMMIT` commits what it wrote so far; the guard sees that the
+  transaction changed, throws `TenantTransactionError` and closes the
+  connection, but can't undo that. Writes after the `COMMIT` fail, in a
+  query or a mutation, because the login is read-only by default. Work that
+  then opens its own `READ WRITE` transaction or turns the default off gets
+  round that; handlers are trusted not to issue transaction control.
 - **A tenant switch undone inside the same transaction.** Work that sets
   `app.tenant_id` (or the `search_path`) to something else, uses it, and sets
   it back before it returns, all within its own transaction, is not seen:
@@ -216,7 +240,8 @@ npm run test:unit
 
 The database tests start one embedded PostgreSQL 18 cluster per run (data
 in `.data`, `TEMP` in `.tmp`), give each test file its own database (with
-`TEMP` revoked from `PUBLIC`, as a service's must be), and
+`TEMP` revoked from `PUBLIC`, as a service's must be; the service login is
+read-only by default, as it must be too), and
 stop the cluster with `pg_ctl stop -m fast`. They need Node 24 or later for
 `--test-global-setup`; the package itself needs Node 22.15.
 
