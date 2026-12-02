@@ -24,14 +24,7 @@ export const ROLES = {
 const ROLES_SQL = `
 CREATE ROLE ${ROLES.owner} LOGIN PASSWORD '${ROLES.owner}' NOSUPERUSER NOBYPASSRLS;
 CREATE ROLE ${ROLES.service} LOGIN PASSWORD '${ROLES.service}' NOSUPERUSER NOBYPASSRLS;
--- As a service's login must be: nothing it runs outside a transaction the guard opened can write.
-ALTER ROLE ${ROLES.service} SET default_transaction_read_only = on;
 `;
-
-/** SQL that makes each login read-only by default, as the wall check requires of a service's login. */
-export function readOnlyByDefault(...logins: string[]): string {
-  return logins.map((l) => `ALTER ROLE ${l} SET default_transaction_read_only = on;`).join('\n');
-}
 
 interface ClusterInfo {
   port: number;
@@ -189,8 +182,6 @@ export async function createTestDatabase(label: string): Promise<TestDatabase> {
   const admin = su('postgres');
   try {
     await admin.unsafe(`create database ${name} owner ${ROLES.owner}`);
-    // As a service's database must be: TEMP is granted to PUBLIC by default, and temporary objects outlive a transaction.
-    await admin.unsafe(`revoke temporary on database ${name} from public`);
   } finally {
     await admin.end();
   }

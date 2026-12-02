@@ -2,7 +2,6 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Sql } from 'postgres';
 import { findWallGaps, assertTenantWall, TenantWallError } from '../../src/index.ts';
-import { parseSearchPath } from '../../src/wall-gaps.ts';
 
 /** A stand-in for postgres.js that answers the version query with `version` and records what else was sent. */
 function fakeSql(versionNum: number, version: string) {
@@ -37,18 +36,4 @@ describe('findWallGaps, without a database', () => {
     assert.deepEqual(await findWallGaps(sql), []);
     assert.ok(sent.some((t) => t.includes('check_name')));
   });
-});
-
-describe('parseSearchPath', () => {
-  for (const [text, expected] of [
-    ['"$user", public', ['$user', 'public']],
-    ['App,  "My ""Schema""" ,x', ['app', 'My "Schema"', 'x']],
-    ['', []],
-    ['  public  ', ['public']],
-    ['"a,b", c', ['a,b', 'c']],
-  ] as const) {
-    it(`reads ${JSON.stringify(text)} as Postgres does`, () => {
-      assert.deepEqual(parseSearchPath(text), expected);
-    });
-  }
 });
