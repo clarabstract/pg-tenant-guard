@@ -144,13 +144,3 @@ The database tests start one embedded PostgreSQL 18 cluster per run (data
 in `.data`, `TEMP` in `.tmp`), give each test file its own database, and
 stop the cluster with `pg_ctl stop -m fast`. They need Node 24 or later for
 `--test-global-setup`; the package itself needs Node 22.15.
-
-## Design notes
-
-In the ideas vault (`C:\agents\ideas`):
-
-- `framework/how-it-works/tenancy-and-access.md`, section "Enforcing the wall"
-- `framework/how-it-works/storage.md`, section "IDs"
-
-The plan is `C:\agents\solutions\framework-runtime\spec\solution-spec.yaml`,
-component `pg-tenant-guard`.

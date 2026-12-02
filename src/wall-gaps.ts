@@ -62,7 +62,6 @@ export const WALL_EXPRESSION = "(tenant_id = (current_setting('app.tenant_id'::t
 // in the schemas checked, and every partition or inheritance child of one,
 // whatever its schema. $1 is the list of schemas to check, or null for every
 // non-system schema.
-// Based on STARTUP_CHECK_SQL in runtime-spikes/local-postgres/lib/checks.js.
 const WALL_GAPS_SQL = `
 with recursive
 has_tenant (oid) as (
