@@ -357,7 +357,10 @@ GRANT USAGE, CREATE ON SCHEMA owned TO ${ROLES.owner};`);
 
   it('finds a login that owns the schema holding a tenant table', async () => {
     const gaps = await loginGaps(role('schema_owner'));
-    assert.deepEqual(gaps.map((g) => [g.check, g.object]), [['login_owns_schema_of_tenant_table', 'owned.thing']]);
+    assert.deepEqual(gaps.map((g) => [g.check, g.object]), [
+      ['login_can_create_in_schema', 'owned'],
+      ['login_owns_schema_of_tenant_table', 'owned.thing'],
+    ]);
   });
 
   it('finds a login that can run programs on the server', async () => {
@@ -421,6 +424,143 @@ CREATE TABLE shadowed (tenant_id uuid NOT NULL, id uuid NOT NULL, PRIMARY KEY (t
     const [row] = await tenantTransaction(db.connect(ROLES.service), { tenantId: TENANT_B, userId: USER_1, roles: [] }, (tx) =>
       tx`select pg_catalog.current_setting('app.tenant_id') t`);
     assert.equal(row?.t, TENANT_B);
+  });
+});
+
+describe('findWallGaps: ways past the wall found in the second review', () => {
+  let db: TestDatabase;
+  let prefix: string;
+  const role = (name: string) => `${prefix}_${name}`;
+  const ROLE_NAMES = ['janitor', 'file_reader', 'stats', 'monitor', 'creator', 'mv_reader', 'col_referencer', 'temp_user'];
+
+  before(async () => {
+    db = await createTestDatabase('guard_wall_review2');
+    prefix = db.name;
+    await db.migrate(NOTE_TABLE);
+    await clusterSql(`
+CREATE ROLE ${role('janitor')} NOLOGIN;
+CREATE ROLE ${role('file_reader')} NOLOGIN;
+CREATE ROLE ${role('stats')} LOGIN PASSWORD '${role('stats')}' IN ROLE pg_read_all_stats;
+CREATE ROLE ${role('monitor')} LOGIN PASSWORD '${role('monitor')}' IN ROLE pg_monitor;
+CREATE ROLE ${role('creator')} LOGIN PASSWORD '${role('creator')}';
+CREATE ROLE ${role('mv_reader')} LOGIN PASSWORD '${role('mv_reader')}';
+CREATE ROLE ${role('col_referencer')} LOGIN PASSWORD '${role('col_referencer')}';
+CREATE ROLE ${role('temp_user')} LOGIN PASSWORD '${role('temp_user')}';`);
+    await db.asSuperuser(`
+-- P4: definer-rights code owned by ordinary roles that can empty a tenant table or read its file.
+GRANT TRUNCATE ON note TO ${role('janitor')};
+GRANT EXECUTE ON FUNCTION pg_read_binary_file(text) TO ${role('file_reader')};
+CREATE FUNCTION public.peek() RETURNS bytea LANGUAGE sql SECURITY DEFINER AS $$ select pg_catalog.pg_read_binary_file(pg_catalog.pg_relation_filepath('public.note')) $$;
+ALTER FUNCTION public.peek() OWNER TO ${role('file_reader')};
+CREATE FUNCTION public.wipe() RETURNS void LANGUAGE sql SECURITY DEFINER AS $$ truncate public.note $$;
+ALTER FUNCTION public.wipe() OWNER TO ${role('janitor')};
+-- An ordinary definer with nothing dangerous: allowed.
+CREATE ROLE ${role('harmless')} NOLOGIN;
+CREATE FUNCTION public.harmless() RETURNS int LANGUAGE sql SECURITY DEFINER AS $$ select 1 $$;
+ALTER FUNCTION public.harmless() OWNER TO ${role('harmless')};
+-- P6b: a materialized view built over a plpgsql function, with no catalog edge to the tenant table.
+CREATE FUNCTION public.all_bodies() RETURNS TABLE (tenant_id uuid, body text) LANGUAGE plpgsql STABLE AS
+  $$ begin return query select n.tenant_id, n.body from public.note n; end $$;
+CREATE MATERIALIZED VIEW public.body_mv AS SELECT * FROM public.all_bodies();
+GRANT SELECT ON public.body_mv TO ${role('mv_reader')};
+-- A view, owned by a role that can read it, over that materialized view.
+CREATE VIEW public.body_mv_view AS SELECT * FROM public.body_mv;
+-- P3: REFERENCES on some columns only.
+GRANT REFERENCES (tenant_id, body) ON note TO ${role('col_referencer')};
+-- P2: CREATE on a schema, and on the database.
+CREATE SCHEMA scratch;
+GRANT USAGE, CREATE ON SCHEMA scratch TO ${role('creator')};
+GRANT CREATE ON DATABASE ${db.name} TO ${role('creator')};
+-- P1: TEMP on the database.
+GRANT TEMPORARY ON DATABASE ${db.name} TO ${role('temp_user')};`);
+  });
+  after(async () => {
+    await db.drop();
+    await clusterSql([...ROLE_NAMES, 'harmless'].map((n) => `DROP ROLE IF EXISTS ${role(n)};`).join('\n'));
+  });
+
+  async function loginGaps(login: string) {
+    return (await findWallGaps(db.connect(login))).filter((g) => g.kind === 'login');
+  }
+
+  it('finds SECURITY DEFINER functions owned by an ordinary role that may TRUNCATE a tenant table or read server files (P4)', async () => {
+    const gaps = await findWallGaps(db.connect(ROLES.service));
+    const wipe = gaps.find((g) => g.check === 'security_definer_function' && g.object === 'wipe()');
+    const peek = gaps.find((g) => g.check === 'security_definer_function' && g.object === 'peek()');
+    assert.ok(wipe, describeGaps(gaps));
+    assert.ok(peek, describeGaps(gaps));
+    assert.match(wipe.detail ?? '', /truncate/);
+    assert.match(peek.detail ?? '', /read_server_files/);
+    assert.ok(!gaps.some((g) => g.object === 'harmless()'), describeGaps(gaps));
+  });
+
+  it('finds REFERENCES granted on some columns of a tenant table (P3)', async () => {
+    const gaps = await loginGaps(role('col_referencer'));
+    assert.deepEqual(gaps.map((g) => [g.check, g.object]), [['login_can_reference_tenant_table', 'note']]);
+  });
+
+  it('finds CREATE on a schema and on the database (P2)', async () => {
+    const gaps = await loginGaps(role('creator'));
+    assert.deepEqual(gaps.map((g) => [g.check, g.object]).sort(), [
+      ['login_can_create_in_schema', 'scratch'],
+      ['login_can_create_schema', db.name],
+    ]);
+  });
+
+  it('finds TEMP on the database (P1)', async () => {
+    const gaps = await loginGaps(role('temp_user'));
+    assert.deepEqual(gaps.map((g) => [g.check, g.object]), [['login_can_create_temp_objects', db.name]]);
+  });
+
+  it('finds TEMP left granted to PUBLIC, as it is by default', async () => {
+    await db.asSuperuser(`GRANT TEMPORARY ON DATABASE ${db.name} TO PUBLIC`);
+    try {
+      const gaps = await loginGaps(ROLES.service);
+      assert.deepEqual(gaps.map((g) => g.check), ['login_can_create_temp_objects']);
+    } finally {
+      await db.asSuperuser(`REVOKE TEMPORARY ON DATABASE ${db.name} FROM PUBLIC`);
+    }
+  });
+
+  it('finds a materialized view the login may read, though nothing in the catalog ties it to a tenant table (P6b)', async () => {
+    const gaps = await loginGaps(role('mv_reader'));
+    assert.deepEqual(gaps.map((g) => [g.check, g.object]), [['login_can_read_materialized_view', 'body_mv']]);
+  });
+
+  it('finds a view without security_invoker over a materialized view', async () => {
+    const gaps = await findWallGaps(db.connect(ROLES.service));
+    assert.ok(gaps.some((g) => g.check === 'view_without_security_invoker' && g.object === 'body_mv_view'), describeGaps(gaps));
+  });
+
+  it('finds membership of pg_read_all_stats, directly or through pg_monitor (P7)', async () => {
+    assert.deepEqual((await loginGaps(role('stats'))).map((g) => [g.check, g.object]), [['login_can_read_all_stats', role('stats')]]);
+    assert.deepEqual((await loginGaps(role('monitor'))).map((g) => [g.check, g.object]), [['login_can_read_all_stats', role('monitor')]]);
+  });
+
+  it('still finds nothing for the plain service login', async () => {
+    assert.deepEqual(await loginGaps(ROLES.service), []);
+  });
+});
+
+describe('findWallGaps on a connection that holds a temporary view named like a catalog (P9)', () => {
+  let db: TestDatabase;
+  before(async () => {
+    db = await createTestDatabase('guard_wall_tempview');
+    await db.migrate(`${NOTE_TABLE}
+ALTER TABLE note NO FORCE ROW LEVEL SECURITY;`);
+    await db.asSuperuser(`GRANT TEMPORARY ON DATABASE ${db.name} TO ${ROLES.service}`);
+  });
+  after(async () => {
+    await db.drop();
+  });
+
+  it('is not blinded by it', async () => {
+    const one = db.connect(ROLES.service, { max: 1 });
+    await one.unsafe(`create temp view pg_class as select * from pg_catalog.pg_class where relname <> 'note'`);
+    await one.unsafe(`create temp view pg_roles as select * from pg_catalog.pg_roles where false`);
+    const gaps = await findWallGaps(one);
+    assert.ok(has(gaps, 'rls_not_forced', 'note'), describeGaps(gaps));
+    assert.ok(gaps.some((g) => g.check === 'login_can_create_temp_objects'), describeGaps(gaps));
   });
 });
 

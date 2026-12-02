@@ -34,11 +34,13 @@ const CHECK_TEXT = {
   global_table_references_tenant_table: 'a table with no tenant_id references a tenant table',
   global_table_inherited_by_tenant_table:
     "a table with no tenant_id is an inheritance parent of a tenant table, so reading it returns every tenant's rows",
-  view_without_security_invoker: "a view over a tenant table runs with its owner's rights (no security_invoker)",
+  view_without_security_invoker:
+    "a view over a tenant table or a materialized view runs with its owner's rights (no security_invoker)",
   materialized_view_over_tenant_table: 'a materialized view keeps tenant rows outside row-level security',
-  rule_over_tenant_table: 'a rule reads or writes a tenant table with the rights of a role that skips row-level security',
+  rule_over_tenant_table:
+    'a rule runs with the rights of a role that skips row-level security or may read a materialized view, so its actions can reach any tenant',
   security_definer_function:
-    'a SECURITY DEFINER function runs as a role that skips row-level security or owns a tenant table (a trigger fires it without any EXECUTE grant)',
+    'a SECURITY DEFINER function runs as a role that could see past or switch off the wall (a trigger fires it without any EXECUTE grant); the detail names what that role can do',
   foreign_table_with_tenant: 'a foreign table has tenant_id, and row-level security cannot be enabled on a foreign table',
   user_mapping_exists: 'a user mapping lets queries reach a database as another user, where the wall does not apply',
   login_is_superuser: 'the login is a superuser, which skips row-level security',
@@ -55,6 +57,16 @@ const CHECK_TEXT = {
     'the login, or a role it can become, may reference this tenant table in a foreign key, whose checks ignore row-level security',
   login_owns_schema_of_tenant_table:
     'the login owns the schema holding this tenant table, or belongs to the role that does, so it can drop and replace the table',
+  login_can_create_in_schema:
+    "the login, or a role it can become, may CREATE in this schema, so it can put a function, operator or type where other tenants' queries find it",
+  login_can_create_schema:
+    "the login, or a role it can become, may create schemas in this database, so it can put a function, operator or type where other tenants' queries find it",
+  login_can_create_temp_objects:
+    'the login, or a role it can become, may create temporary objects in this database, which outlive the transaction (TEMP is granted to PUBLIC by default: revoke it)',
+  login_can_read_materialized_view:
+    'the login, or a role it can become, may read this materialized view, whose rows row-level security does not wall off',
+  login_can_read_all_stats:
+    "the login belongs to pg_read_all_stats (pg_monitor includes it), so it can read every session's query text and more",
   login_has_app_setting_default: 'an app.* setting has a default that applies to the login, which would stand in for a missing one',
   session_has_app_setting: 'the session already has an app.* setting outside any transaction, which would stand in for a missing one',
 } as const;
@@ -70,6 +82,11 @@ const LOGIN_CHECKS = new Set<string>([
   'login_can_trigger_tenant_table',
   'login_can_reference_tenant_table',
   'login_owns_schema_of_tenant_table',
+  'login_can_create_in_schema',
+  'login_can_create_schema',
+  'login_can_create_temp_objects',
+  'login_can_read_materialized_view',
+  'login_can_read_all_stats',
   'login_has_app_setting_default',
   'session_has_app_setting',
 ]);
@@ -144,8 +161,11 @@ view_dep (view_oid, base_oid) as (
   join pg_rewrite r on r.oid = d.objid
   where d.classid = 'pg_rewrite'::regclass and d.refclassid = 'pg_class'::regclass and r.ev_class <> d.refobjid
 ),
+-- Views and materialized views over a tenant table, or over a materialized
+-- view (whose rows row-level security never walls off), at any depth.
 over_tenant (view_oid) as (
-  select view_oid from view_dep where base_oid in (select oid from tenant_table)
+  select view_oid from view_dep
+  where base_oid in (select oid from tenant_table) or base_oid in (select oid from pg_class where relkind = 'm')
   union
   select vd.view_oid from view_dep vd join over_tenant o on vd.base_oid = o.view_oid
 ),
@@ -163,16 +183,66 @@ login as (
 reachable as (
   select r.oid, r.rolname from pg_roles r where exists (select 1 from login l where pg_has_role(l.oid, r.oid, 'MEMBER'))
 ),
--- Roles that skip row-level security when code runs with their rights.
-unwalled_role as (
-  select oid from pg_roles where rolsuper or rolbypassrls
+-- Roles whose rights other code runs with: owners of SECURITY DEFINER
+-- functions, and owners of tables that carry rules.
+definer as (
+  select p.proowner as oid from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+  where p.prosecdef and n.nspname not in ('pg_catalog', 'information_schema')
+  union
+  select c.relowner from pg_rewrite r join pg_class c on c.oid = r.ev_class
+  where r.rulename <> '_RETURN' and c.relnamespace not in ('pg_catalog'::regnamespace, 'information_schema'::regnamespace)
 ),
-rule_over_tenant as (
-  select distinct r.ev_class, r.rulename
-  from pg_rewrite r
-  join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = r.oid and d.refclassid = 'pg_class'::regclass
-  where r.rulename <> '_RETURN'
-    and (d.refobjid in (select oid from tenant_table) or d.refobjid in (select view_oid from over_tenant))
+-- Every role the login or one of those owners can act as, with or without INHERIT.
+candidate as (
+  select r.oid from pg_roles r
+  where exists (select 1 from login l where pg_has_role(l.oid, r.oid, 'MEMBER'))
+     or exists (select 1 from definer d where pg_has_role(d.oid, r.oid, 'MEMBER'))
+),
+-- The one list of what lets a role see past or switch off the wall when
+-- code runs with its rights. Each privilege test counts what the role
+-- inherits and what PUBLIC has; a role it can SET ROLE to is covered by
+-- joining through pg_has_role(..., 'MEMBER').
+power (oid, what, object) as (
+  select oid, 'superuser', null::text from pg_roles where rolsuper and oid in (select oid from candidate)
+  union all
+  select oid, 'bypassrls', null from pg_roles where rolbypassrls and oid in (select oid from candidate)
+  union all
+  select t.relowner, 'owns_tenant_table', t.name from tenant_table t where t.relowner in (select oid from candidate)
+  union all
+  select n.nspowner, 'owns_schema_of_tenant_table', t.name
+  from tenant_table t join pg_namespace n on n.oid = t.relnamespace where n.nspowner in (select oid from candidate)
+  union all
+  select c.oid, 'truncate', t.name from candidate c join tenant_table t on has_table_privilege(c.oid, t.oid, 'TRUNCATE')
+  union all
+  select c.oid, 'trigger', t.name from candidate c join tenant_table t on has_table_privilege(c.oid, t.oid, 'TRIGGER')
+  union all
+  -- has_any_column_privilege also sees REFERENCES granted on some columns only.
+  select c.oid, 'references', t.name from candidate c join tenant_table t on has_any_column_privilege(c.oid, t.oid, 'REFERENCES')
+  union all
+  select c.oid, 'read_server_files', f.oid::regprocedure::text
+  from candidate c join pg_proc f on has_function_privilege(c.oid, f.oid, 'EXECUTE')
+  where f.pronamespace = 'pg_catalog'::regnamespace and f.proname in ('pg_read_file', 'pg_read_binary_file', 'lo_import')
+  union all
+  select oid, 'run_server_programs', null from candidate where oid = 'pg_execute_server_program'::regrole
+  union all
+  select oid, 'read_all_stats', null from candidate where oid = 'pg_read_all_stats'::regrole
+  union all
+  select c.oid, 'create_in_schema', n.nspname::text
+  from candidate c join pg_namespace n on has_schema_privilege(c.oid, n.oid, 'CREATE')
+  where n.nspname not like 'pg\\_temp\\_%' and n.nspname not like 'pg\\_toast\\_temp\\_%'
+  union all
+  select oid, 'create_schema', current_database()::text from candidate where has_database_privilege(oid, current_database(), 'CREATE')
+  union all
+  select oid, 'create_temp', current_database()::text from candidate where has_database_privilege(oid, current_database(), 'TEMP')
+  union all
+  select c.oid, 'read_materialized_view', m.oid::regclass::text
+  from candidate c join pg_class m on m.relkind = 'm' and has_table_privilege(c.oid, m.oid, 'SELECT')
+),
+-- Login gaps that name an object, with the roles the login can become that have it.
+login_power (what, object, roles) as (
+  select p.what, p.object, string_agg(distinct r.rolname, ',' order by r.rolname)
+  from power p join reachable r on r.oid = p.oid
+  group by p.what, p.object
 ),
 problem (check_name, object, detail) as (
   select 'rls_not_enabled', name, null from tenant_table where not relrowsecurity
@@ -235,15 +305,26 @@ problem (check_name, object, detail) as (
   select 'materialized_view_over_tenant_table', v.oid::regclass::text, null
   from pg_class v where v.oid in (select view_oid from over_tenant) and v.relkind = 'm'
   union all
-  select 'rule_over_tenant_table', r.ev_class::regclass::text || '.' || r.rulename, pg_get_userbyid(c.relowner)
-  from rule_over_tenant r join pg_class c on c.oid = r.ev_class
-  where c.relowner in (select oid from unwalled_role)
+  -- A rule's actions are checked against its table owner's rights for the
+  -- relations they name (functions they call run as the caller), so what
+  -- matters there is skipping row-level security or reading a materialized
+  -- view. Any such rule is reported, whatever it names: a function or
+  -- materialized view between it and a tenant table leaves no pg_depend row.
+  select 'rule_over_tenant_table', r.ev_class::regclass::text || '.' || r.rulename,
+         pg_get_userbyid(c.relowner) || ' (' || string_agg(distinct w.what, ', ' order by w.what) || ')'
+  from pg_rewrite r join pg_class c on c.oid = r.ev_class
+  join power w on pg_has_role(c.relowner, w.oid, 'MEMBER') and w.what in ('superuser', 'bypassrls', 'read_materialized_view')
+  where r.rulename <> '_RETURN' and c.relnamespace not in ('pg_catalog'::regnamespace, 'information_schema'::regnamespace)
+  group by r.ev_class, r.rulename, c.relowner
   union all
-  select 'security_definer_function', p.oid::regprocedure::text, pg_get_userbyid(p.proowner)
+  -- Definer-rights code can do anything its owner can, so the owner is held
+  -- to the same list as the login.
+  select 'security_definer_function', p.oid::regprocedure::text,
+         pg_get_userbyid(p.proowner) || ' (' || string_agg(distinct w.what, ', ' order by w.what) || ')'
   from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+  join power w on pg_has_role(p.proowner, w.oid, 'MEMBER')
   where p.prosecdef and n.nspname not in ('pg_catalog', 'information_schema')
-    and (p.proowner in (select oid from unwalled_role)
-         or exists (select 1 from tenant_table t where pg_has_role(p.proowner, t.relowner, 'MEMBER')))
+  group by p.oid, p.proowner
   union all
   select 'foreign_table_with_tenant', c.oid::regclass::text, null
   from pg_class c where c.oid in (select oid from has_tenant) and c.relkind = 'f'
@@ -260,29 +341,28 @@ problem (check_name, object, detail) as (
     and r.oid not in (select oid from login)
     and exists (select 1 from login l where pg_has_role(l.oid, r.oid, 'MEMBER'))
   union all
-  select 'login_owns_or_is_member_of_owner', t.name, pg_get_userbyid(t.relowner)
-  from tenant_table t where exists (select 1 from login l where pg_has_role(l.oid, t.relowner, 'MEMBER'))
-  union all
-  select 'login_can_truncate_tenant_table', t.name, string_agg(r.rolname, ',' order by r.rolname)
-  from tenant_table t join reachable r on has_table_privilege(r.oid, t.oid, 'TRUNCATE') group by t.name
-  union all
-  select 'login_can_trigger_tenant_table', t.name, string_agg(r.rolname, ',' order by r.rolname)
-  from tenant_table t join reachable r on has_table_privilege(r.oid, t.oid, 'TRIGGER') group by t.name
-  union all
-  select 'login_can_reference_tenant_table', t.name, string_agg(r.rolname, ',' order by r.rolname)
-  from tenant_table t join reachable r on has_table_privilege(r.oid, t.oid, 'REFERENCES') group by t.name
-  union all
-  select 'login_owns_schema_of_tenant_table', t.name, pg_get_userbyid(n.nspowner)
-  from tenant_table t join pg_namespace n on n.oid = t.relnamespace
-  where exists (select 1 from login l where pg_has_role(l.oid, n.nspowner, 'MEMBER'))
-  union all
-  select 'login_can_read_server_files', f.oid::regprocedure::text, string_agg(r.rolname, ',' order by r.rolname)
-  from pg_proc f join reachable r on has_function_privilege(r.oid, f.oid, 'EXECUTE')
-  where f.pronamespace = 'pg_catalog'::regnamespace and f.proname in ('pg_read_file', 'pg_read_binary_file', 'lo_import')
-  group by f.oid
+  select case what
+           when 'owns_tenant_table' then 'login_owns_or_is_member_of_owner'
+           when 'owns_schema_of_tenant_table' then 'login_owns_schema_of_tenant_table'
+           when 'truncate' then 'login_can_truncate_tenant_table'
+           when 'trigger' then 'login_can_trigger_tenant_table'
+           when 'references' then 'login_can_reference_tenant_table'
+           when 'read_server_files' then 'login_can_read_server_files'
+           when 'create_in_schema' then 'login_can_create_in_schema'
+           when 'create_schema' then 'login_can_create_schema'
+           when 'create_temp' then 'login_can_create_temp_objects'
+           when 'read_materialized_view' then 'login_can_read_materialized_view'
+         end,
+         object, roles
+  from login_power
+  where what in ('owns_tenant_table', 'owns_schema_of_tenant_table', 'truncate', 'trigger', 'references', 'read_server_files',
+                 'create_in_schema', 'create_schema', 'create_temp', 'read_materialized_view')
   union all
   select 'login_can_run_server_programs', l.rolname, null
-  from login l where pg_has_role(l.oid, 'pg_execute_server_program', 'MEMBER')
+  from login l where exists (select 1 from power p where p.what = 'run_server_programs' and pg_has_role(l.oid, p.oid, 'MEMBER'))
+  union all
+  select 'login_can_read_all_stats', l.rolname, null
+  from login l where exists (select 1 from power p where p.what = 'read_all_stats' and pg_has_role(l.oid, p.oid, 'MEMBER'))
   union all
   select 'login_has_app_setting_default', coalesce(d.datname, 'all databases') || ' / ' || coalesce(pg_get_userbyid(nullif(s.setrole, 0)), 'all roles'),
          array_to_string(s.setconfig, ',')
@@ -318,9 +398,13 @@ export async function findWallGaps(sql: Sql, options: WallCheckOptions = {}): Pr
   if (schemas && schemas.length === 0) throw new Error('schemas must name at least one schema; leave it out to check them all');
   const rows = await sql.begin('read only', async (tx) => {
     // pg_catalog first, so a function, operator or type of the same name in
-    // another schema is printed schema-qualified and can't pass for the wall.
-    // Qualified, since this runs before the path is fixed.
-    await tx`select pg_catalog.set_config('search_path', pg_catalog.concat_ws(', ', 'pg_catalog', nullif(pg_catalog.current_setting('search_path'), '')), true)`;
+    // another schema is printed schema-qualified and can't pass for the wall,
+    // and pg_temp named last, since otherwise it is searched before
+    // pg_catalog and a temporary view named pg_class would answer for it.
+    // The connection's own path stays in between only so that names print
+    // as they would for the service. Qualified, since this runs before the
+    // path is fixed.
+    await tx`select pg_catalog.set_config('search_path', pg_catalog.concat_ws(', ', 'pg_catalog', nullif(pg_catalog.current_setting('search_path'), ''), 'pg_temp'), true)`;
     if (schemas) {
       const missing = await tx<{ name: string }[]>`
         select name from unnest(${schemas}::text[]) name where not exists (select 1 from pg_namespace where nspname = name)`;

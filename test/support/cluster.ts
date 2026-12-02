@@ -182,6 +182,8 @@ export async function createTestDatabase(label: string): Promise<TestDatabase> {
   const admin = su('postgres');
   try {
     await admin.unsafe(`create database ${name} owner ${ROLES.owner}`);
+    // As a service's database must be: TEMP is granted to PUBLIC by default, and temporary objects outlive a transaction.
+    await admin.unsafe(`revoke temporary on database ${name} from public`);
   } finally {
     await admin.end();
   }

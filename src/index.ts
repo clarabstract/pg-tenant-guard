@@ -4,6 +4,7 @@ export {
   InvalidTenantScopeError,
   TenantTransactionError,
   type TenantScope,
+  type TenantTransactionOptions,
 } from './tenant-transaction.ts';
 export {
   findWallGaps,

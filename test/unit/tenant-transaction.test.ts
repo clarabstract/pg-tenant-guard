@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Sql } from 'postgres';
-import { tenantTransaction, InvalidTenantScopeError, SETTINGS } from '../../src/index.ts';
+import { tenantTransaction, InvalidTenantScopeError, TenantTransactionError, SETTINGS } from '../../src/index.ts';
 
 const T = '0195d6f2-7c1a-7b3e-9a4f-1c2d3e4f5a6b';
 const U = '0195d6f2-7c1a-7b3e-9a4f-aaaaaaaaaaaa';
@@ -13,18 +13,23 @@ function fakeSql() {
     async begin(mode: string, fn: (tx: unknown) => Promise<unknown>) {
       const call = { mode, queries: [] as { text: string; values: unknown[] }[] };
       calls.push(call);
-      // Answers the scope queries as Postgres would: the settings as just set, no temporary tables.
-      let state = { tenant_id: '', user_id: '', roles: '', db_role: 'service', temp_relations: 0, held_cursors: 0 };
+      // Answers the scope queries as Postgres would: the settings as just set, the same
+      // transaction throughout, no temporary objects.
+      let state: Record<string, unknown> = {};
       const tx = (strings: TemplateStringsArray, ...values: unknown[]) => {
         call.queries.push({ text: strings.join('$'), values });
-        if (strings.join('').includes('set_config')) {
-          state = { tenant_id: values[1] as string, user_id: values[3] as string, roles: values[5] as string, db_role: 'service', temp_relations: 0, held_cursors: 0 };
-          return Promise.resolve([state]);
-        }
         return Promise.resolve([]);
       };
-      tx.unsafe = (text: string) => {
-        call.queries.push({ text, values: [] });
+      tx.unsafe = (text: string, values: unknown[] = []) => {
+        call.queries.push({ text, values });
+        if (text.includes('set_config')) {
+          state = {
+            tenant_id: values[1], user_id: values[3], roles: values[5], search_path: values[6],
+            session_tenant_id: null, session_user_id: null, session_roles: null,
+            db_role: 'service', login: 'service', read_only: mode === 'read only' ? 'on' : 'off', vxid: '3/7',
+            temp_objects: 0, held_cursors: 0,
+          };
+        }
         return Promise.resolve([state]);
       };
       return fn(tx);
@@ -45,8 +50,43 @@ describe('tenantTransaction, without a database', () => {
     const [setup] = calls[0]!.queries;
     assert.ok(setup);
     assert.equal(ranAfter, 1, 'the settings query is sent before the work');
-    assert.deepEqual(setup.values, [SETTINGS.tenantId, T, SETTINGS.userId, U, SETTINGS.roles, 'CHAT,ADMIN']);
-    assert.equal(setup.text.match(/set_config\(\$, \$, true\)/g)?.length, 3, 'every set_config is local to the transaction');
+    assert.deepEqual(setup.values, [SETTINGS.tenantId, T, SETTINGS.userId, U, SETTINGS.roles, 'CHAT,ADMIN', '"public", pg_catalog, pg_temp']);
+    assert.equal(setup.text.match(/set_config\(\$\d, \$\d, true\)/g)?.length, 3, 'every set_config is local to the transaction');
+    assert.match(setup.text, /set_config\('search_path', \$7, true\)/);
+  });
+
+  it('pins the search_path to the schemas given, quoted, then pg_catalog and pg_temp', async () => {
+    const { sql, calls } = fakeSql();
+    await tenantTransaction(sql, { tenantId: T, userId: U, roles: [] }, async () => null, { searchPath: ['app', 'We"ird'] });
+    assert.equal(calls[0]!.queries[0]!.values[6], '"app", "We""ird", pg_catalog, pg_temp');
+  });
+
+  for (const [label, searchPath] of [
+    ['an empty schema name', ['']],
+    ['pg_temp, which is always last', ['pg_temp', 'public']],
+    ['pg_catalog, which always follows the schemas', ['PG_CATALOG']],
+    ['a search path that is not a list', 'public'],
+  ] as const) {
+    it(`refuses ${label} in searchPath before sending anything`, async () => {
+      const { sql, calls } = fakeSql();
+      await assert.rejects(
+        tenantTransaction(sql, { tenantId: T, userId: U, roles: [] }, async () => null, { searchPath: searchPath as never }),
+        InvalidTenantScopeError,
+      );
+      assert.equal(calls.length, 0);
+    });
+  }
+
+  it('refuses, and so rolls back, when the state read at the end is not the one set', async () => {
+    const { sql } = fakeSql();
+    await assert.rejects(
+      tenantTransaction(sql, { tenantId: T, userId: U, roles: [] }, async (tx) => {
+        // The fake answers every later query with this state, as if the work had started another transaction.
+        const [state] = (await (tx as unknown as { unsafe(t: string): Promise<Record<string, unknown>[]> }).unsafe('select')) ?? [];
+        state!['vxid'] = '3/8';
+      }),
+      TenantTransactionError,
+    );
   });
 
   it('opens a read-write transaction by default and a read-only one on request', async () => {

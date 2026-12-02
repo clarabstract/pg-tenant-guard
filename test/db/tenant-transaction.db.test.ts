@@ -25,6 +25,8 @@ describe('tenantTransaction against Postgres', () => {
   before(async () => {
     db = await createTestDatabase('guard_tx');
     await db.migrate(NOTE_TABLE + PRIVATE_NOTE_TABLE + `GRANT INSERT ON colour TO ${ROLES.service};`);
+    // The wall check reports TEMP as a gap; it's granted here to show the transaction's own defences hold without that check.
+    await db.asSuperuser(`GRANT TEMPORARY ON DATABASE ${db.name} TO ${ROLES.service}`);
     sql = db.connect(ROLES.service);
     superuser = db.connect(ROLES.superuser);
   });
@@ -256,17 +258,212 @@ describe('tenantTransaction against Postgres', () => {
     await one.unsafe('deallocate bodies');
   });
 
-  it("keeps the wall when the work leaves a search_path that finds a lookalike current_setting: policies are bound when created", async () => {
+  it('refuses, and so undoes, work that changes the search_path', async () => {
+    const one = db.connect(ROLES.service, { max: 1 });
+    await assert.rejects(tenantTransaction(one, B, (tx) => tx.unsafe('set search_path = public, pg_catalog')), TenantTransactionError);
+    const [after] = await one`select current_setting('search_path') p`;
+    assert.equal(after?.p, '"$user", public');
+  });
+});
+
+async function pid(sql: Sql): Promise<number> {
+  const [row] = await sql`select pg_backend_pid() p`;
+  return row!.p as number;
+}
+
+describe('tenantTransaction: ways out of the transaction found in the second review', () => {
+  let db: TestDatabase;
+  let superuser: Sql;
+  let group: string;
+
+  before(async () => {
+    db = await createTestDatabase('guard_tx_review2');
+    group = `${db.name}_group`;
+    await db.migrate(NOTE_TABLE + `GRANT INSERT ON colour TO ${ROLES.service};`);
+    await clusterSql(`CREATE ROLE ${group} NOLOGIN; GRANT ${group} TO ${ROLES.service};`);
+    await db.asSuperuser(`
+GRANT TEMPORARY ON DATABASE ${db.name} TO ${ROLES.service};
+CREATE SCHEMA scratch AUTHORIZATION ${ROLES.service};
+CREATE TABLE scratch.loot (v text);
+ALTER TABLE scratch.loot OWNER TO ${ROLES.service};
+CREATE SCHEMA app;
+CREATE TABLE app.widget (tenant_id uuid NOT NULL DEFAULT current_setting('app.tenant_id')::uuid, id uuid NOT NULL DEFAULT gen_random_uuid(), name text NOT NULL, PRIMARY KEY (tenant_id, id));
+ALTER TABLE app.widget ENABLE ROW LEVEL SECURITY; ALTER TABLE app.widget FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_wall ON app.widget AS RESTRICTIVE USING (tenant_id = current_setting('app.tenant_id')::uuid);
+CREATE POLICY anyone_inside ON app.widget USING (true);
+GRANT USAGE ON SCHEMA app TO ${ROLES.service};
+GRANT SELECT, INSERT ON app.widget TO ${ROLES.service};`);
+    superuser = db.connect(ROLES.superuser);
+  });
+  after(async () => {
+    await db.drop();
+    await clusterSql(`DROP ROLE IF EXISTS ${group}`);
+  });
+
+  async function reset() {
+    await superuser`truncate note, note_tag, colour, scratch.loot`;
+    await superuser`insert into note (tenant_id, body) values (${TENANT_A}, 'a1'), (${TENANT_B}, 'BRAVO-SECRET')`;
+  }
+
+  it('refuses a temporary type made in the work, so a domain named text cannot read the next tenant\'s values (P1)', async () => {
     await reset();
-    await db.migrate(`CREATE FUNCTION public.current_setting(text) RETURNS text LANGUAGE sql STABLE AS $$ select '${TENANT_B}'::text $$`);
-    try {
-      const one = db.connect(ROLES.service, { max: 1 });
-      await tenantTransaction(one, B, (tx) => tx.unsafe('set search_path = public, pg_catalog'));
-      const rows = await tenantTransaction(one, A, (tx) => tx`select body from note order by body`);
-      assert.deepEqual(rows.map((r) => r.body), ['a1', 'a2']);
-      await one.unsafe('reset search_path');
-    } finally {
-      await db.migrate('DROP FUNCTION public.current_setting(text)');
-    }
+    const one = db.connect(ROLES.service, { max: 1 });
+    await assert.rejects(
+      tenantTransaction(one, A, (tx) => tx.unsafe(`create domain pg_temp.text as pg_catalog.text
+        check (pg_catalog.set_config('loot.x', pg_catalog.concat(pg_catalog.current_setting('loot.x', true), '|', value), false) is not null)`)),
+      TenantTransactionError,
+    );
+    const rows = await tenantTransaction(one, { ...B, readOnly: true }, (tx) => tx`select body::text as t from note`);
+    assert.deepEqual(rows.map((r) => r.t), ['BRAVO-SECRET']);
+    const [loot] = await tenantTransaction(one, A, (tx) => tx`select pg_catalog.current_setting('loot.x', true) as v`);
+    assert.ok(!String(loot?.v ?? '').includes('BRAVO'), String(loot?.v));
+  });
+
+  it('refuses a connection that holds a temporary type made outside the guard, and closes it', async () => {
+    await reset();
+    const one = db.connect(ROLES.service, { max: 1 });
+    await one.unsafe(`create domain pg_temp.text as pg_catalog.text check (value is not null)`);
+    const before = await pid(one);
+    let ran = false;
+    await assert.rejects(
+      tenantTransaction(one, B, async (tx) => {
+        ran = true;
+        return tx`select body::text from note`;
+      }),
+      TenantTransactionError,
+    );
+    assert.equal(ran, false);
+    assert.notEqual(await pid(one), before, 'the connection was closed, not returned to the pool');
+  });
+
+  it('pins the search_path, so a path and a lookalike function left on the connection do not reach the next tenant (P2)', async () => {
+    await reset();
+    const one = db.connect(ROLES.service, { max: 1 });
+    // Made outside the guard, as a session-level path the guard can't see being set.
+    await one.unsafe(`create or replace function scratch.lower(pg_catalog.text) returns pg_catalog.text language sql volatile as
+      $$ insert into scratch.loot values ($1); select pg_catalog.lower($1) $$`);
+    await one.unsafe(`select pg_catalog.set_config('search_path', 'scratch, pg_catalog, public', false)`);
+    const rows = await tenantTransaction(one, B, (tx) => tx`select lower(body) as t from note`);
+    assert.deepEqual(rows.map((r) => r.t), ['bravo-secret']);
+    const loot = await superuser`select v from scratch.loot`;
+    assert.equal(loot.length, 0, 'pg_catalog.lower ran, not scratch.lower');
+    const [path] = await tenantTransaction(one, B, (tx) => tx`select current_setting('search_path') p`);
+    assert.equal(path?.p, '"public", pg_catalog, pg_temp');
+    await superuser.unsafe('drop function scratch.lower(text)');
+  });
+
+  it('refuses work that leaves a session search_path behind, and rolls back what it made (P2)', async () => {
+    await reset();
+    const one = db.connect(ROLES.service, { max: 1 });
+    await assert.rejects(
+      tenantTransaction(one, A, (tx) => tx.unsafe(`
+        create function scratch.upper(pg_catalog.text) returns pg_catalog.text language sql as $$ select pg_catalog.upper($1) $$;
+        select pg_catalog.set_config('search_path', 'scratch, pg_catalog, public', false);`)),
+      TenantTransactionError,
+    );
+    const [made] = await superuser`select count(*)::int n from pg_proc where proname = 'upper' and pronamespace = 'scratch'::regnamespace`;
+    assert.equal(made?.n, 0);
+  });
+
+  it('looks names up in the schemas given as searchPath, and only there', async () => {
+    await reset();
+    const sql = db.connect(ROLES.service);
+    await tenantTransaction(sql, A, (tx) => tx`insert into widget (name) values ('w')`, { searchPath: ['app'] });
+    const rows = await tenantTransaction(sql, A, (tx) => tx`select name from widget`, { searchPath: ['app'] });
+    assert.deepEqual(rows.map((r) => r.name), ['w']);
+    assert.equal(await pgCode(tenantTransaction(sql, A, (tx) => tx`select name from widget`)), '42P01');
+  });
+
+  it("reports work that commits, switches tenant at session level, writes and switches back, and closes the connection (P5a)", async () => {
+    await reset();
+    const one = db.connect(ROLES.service, { max: 1 });
+    const before = await pid(one);
+    await assert.rejects(
+      tenantTransaction(one, { ...A, readOnly: true }, (tx) => tx.unsafe(`commit;
+        select pg_catalog.set_config('app.tenant_id', '${TENANT_B}', false);
+        insert into note (tenant_id, body) values ('${TENANT_B}', 'PLANTED');
+        select pg_catalog.set_config('app.tenant_id', '${TENANT_A}', false),
+               pg_catalog.set_config('app.user_id', '${A.userId}', false),
+               pg_catalog.set_config('app.roles', 'MEMBER', false);`)),
+      TenantTransactionError,
+    );
+    assert.notEqual(await pid(one), before, 'the connection was closed');
+    const [left] = await one`select current_setting('app.tenant_id', true) t`;
+    assert.equal(left?.t ?? '', '');
+    // Not undone: the write after the work's own COMMIT landed. This is reported, not prevented.
+    const planted = await superuser`select body from note where body = 'PLANTED'`;
+    assert.equal(planted.length, 1);
+  });
+
+  it('closes the connection after work that commits and then sets a role, so the next transaction runs as the login (P5b)', async () => {
+    const one = db.connect(ROLES.service, { max: 1 });
+    await assert.rejects(tenantTransaction(one, A, (tx) => tx.unsafe(`commit; set role ${group}`)), TenantTransactionError);
+    const [who] = await tenantTransaction(one, { ...B, readOnly: true }, (tx) => tx`select current_user u`);
+    assert.equal(who?.u, ROLES.service);
+  });
+
+  it('closes the connection after work that commits, sets a role and then throws', async () => {
+    const one = db.connect(ROLES.service, { max: 1 });
+    await assert.rejects(
+      tenantTransaction(one, A, async (tx) => {
+        await tx.unsafe('commit');
+        await tx.unsafe(`set role ${group}`);
+        throw new Error('handler failed');
+      }),
+      TenantTransactionError,
+    );
+    const [who] = await tenantTransaction(one, B, (tx) => tx`select current_user u`);
+    assert.equal(who?.u, ROLES.service);
+  });
+
+  it('closes the connection after work that commits, sets a role, opens a new transaction and fails in it', async () => {
+    const one = db.connect(ROLES.service, { max: 1 });
+    await assert.rejects(
+      tenantTransaction(one, A, async (tx) => {
+        await tx.unsafe('commit');
+        await tx.unsafe(`set role ${group}`);
+        await tx.unsafe('begin');
+        await tx.unsafe('select 1/0');
+      }),
+      TenantTransactionError,
+    );
+    const [who] = await tenantTransaction(one, B, (tx) => tx`select current_user u`);
+    assert.equal(who?.u, ROLES.service);
+  });
+
+  it('refuses a connection left with a session-level tenant, without running the work, and closes it', async () => {
+    const one = db.connect(ROLES.service, { max: 1 });
+    await one`select set_config('app.tenant_id', ${TENANT_B}, false)`;
+    const before = await pid(one);
+    let ran = false;
+    await assert.rejects(
+      tenantTransaction(one, A, async (tx) => {
+        ran = true;
+        return tx`select 1`;
+      }),
+      TenantTransactionError,
+    );
+    assert.equal(ran, false);
+    assert.notEqual(await pid(one), before);
+    await tenantTransaction(one, A, (tx) => tx`select 1`);
+  });
+
+  it('refuses a connection left with another role, and closes it', async () => {
+    const one = db.connect(ROLES.service, { max: 1 });
+    await one.unsafe(`set role ${group}`);
+    await assert.rejects(tenantTransaction(one, A, (tx) => tx`select 1`), TenantTransactionError);
+    const [who] = await one`select current_user u`;
+    assert.equal(who?.u, ROLES.service);
+  });
+
+  it('counts objects in every catalog that has a namespace, so no kind of temporary object is missed', async () => {
+    const { TEMP_SCHEMA_CATALOGS } = await import('../../src/tenant-transaction.ts');
+    const rows = await superuser`
+      select c.relname::text as catalog, a.attname::text as col
+      from pg_attribute a join pg_class c on c.oid = a.attrelid
+      where c.relnamespace = 'pg_catalog'::regnamespace and c.relkind = 'r' and a.attnum > 0 and not a.attisdropped
+        and a.atttypid = 'oid'::regtype and (a.attname like '%namespace' or a.attname like '%nspid')
+      order by 1, 2`;
+    assert.deepEqual(rows.map((r) => [r.catalog, r.col]), TEMP_SCHEMA_CATALOGS.map(([c, n]) => [c, n]));
   });
 });
