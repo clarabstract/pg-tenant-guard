@@ -93,7 +93,10 @@ And:
 
 The login (`session_user` and `current_user`) must not be a superuser or
 have `BYPASSRLS`, belong to a role that is or has, or own a tenant table or
-belong to the role that does. It must not have an `app.*` default from
+belong to the role that does, and it must not hold `TRUNCATE` on a tenant
+table, directly or through a role it can become (row-level security doesn't
+apply to `TRUNCATE`, so a handler's truncate would empty every tenant's rows;
+grant `SELECT, INSERT, UPDATE, DELETE`, not `ALL`). It must not have an `app.*` default from
 `ALTER ROLE`/`ALTER DATABASE`, and its session must not already carry an
 `app.*` setting.
 
@@ -120,9 +123,12 @@ between clients.
   with the next transaction's settings.)
 - **Data copied out of the wall** by a migration or a privileged job into
   a table without `tenant_id`, a file or another database.
-- **Code the check can't read**, such as function bodies and
-  `SECURITY DEFINER` functions or rules, which run with their owner's
-  rights.
+- **Code the check can't read**, such as function bodies.
+- **A `SECURITY DEFINER` function or a rule** owned by a role the wall
+  doesn't hold: it runs with its owner's rights.
+- **A foreign table** holding tenant rows.
+- **Tenant tables in a schema the check wasn't told about** that the
+  login's `search_path` reaches: list every schema handlers can reach.
 
 ## Tests
 

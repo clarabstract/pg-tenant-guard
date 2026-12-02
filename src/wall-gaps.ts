@@ -36,6 +36,7 @@ const CHECK_TEXT = {
   login_bypasses_rls: 'the login has BYPASSRLS',
   login_can_become_privileged_role: 'the login belongs to a role that is a superuser or has BYPASSRLS',
   login_owns_or_is_member_of_owner: 'the login owns this tenant table, or belongs to the role that does',
+  login_can_truncate_tenant_table: 'the login, or a role it can become, may TRUNCATE this tenant table, which empties it for every tenant',
   login_has_app_setting_default: 'an app.* setting has a default that applies to the login, which would stand in for a missing one',
   session_has_app_setting: 'the session already has an app.* setting outside any transaction, which would stand in for a missing one',
   server_version_unsupported: 'the guard needs PostgreSQL 15 or later, and this server is older; nothing else was checked',
@@ -46,6 +47,7 @@ const LOGIN_CHECKS = new Set<string>([
   'login_bypasses_rls',
   'login_can_become_privileged_role',
   'login_owns_or_is_member_of_owner',
+  'login_can_truncate_tenant_table',
   'login_has_app_setting_default',
   'session_has_app_setting',
 ]);
@@ -202,6 +204,13 @@ problem (check_name, object, detail) as (
   union all
   select 'login_owns_or_is_member_of_owner', t.name, pg_get_userbyid(t.relowner)
   from tenant_table t where exists (select 1 from login l where pg_has_role(l.oid, t.relowner, 'MEMBER'))
+  union all
+  -- Row-level security does not apply to TRUNCATE. pg_has_role MEMBER also counts roles the login can only SET ROLE to.
+  select 'login_can_truncate_tenant_table', t.name, string_agg(r.rolname, ',' order by r.rolname)
+  from tenant_table t
+  join pg_roles r on has_table_privilege(r.oid, t.oid, 'TRUNCATE')
+  where exists (select 1 from login l where pg_has_role(l.oid, r.oid, 'MEMBER'))
+  group by t.name
   union all
   select 'login_has_app_setting_default', coalesce(d.datname, 'all databases') || ' / ' || coalesce(pg_get_userbyid(nullif(s.setrole, 0)), 'all roles'),
          array_to_string(s.setconfig, ',')

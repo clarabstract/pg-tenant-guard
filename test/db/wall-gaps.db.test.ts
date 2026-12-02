@@ -248,12 +248,13 @@ ALTER ROLE ${role('group')} IN DATABASE ${db.name} SET app.roles = 'ADMIN';
 CREATE ROLE ${role('in_group')} LOGIN PASSWORD '${role('in_group')}' NOSUPERUSER NOBYPASSRLS IN ROLE ${role('group')};
 CREATE ROLE ${role('upper_default')} LOGIN PASSWORD '${role('upper_default')}' NOSUPERUSER NOBYPASSRLS;
 ALTER ROLE ${role('upper_default')} SET "APP.TENANT_ID" = '${TENANT_A}';
+CREATE ROLE ${role('grant_all')} LOGIN PASSWORD '${role('grant_all')}' NOSUPERUSER NOBYPASSRLS;
 `);
   });
   after(async () => {
     await db.drop();
     await clusterSql(
-      ['upper_default', 'in_group', 'group', 'defaulted', 'in_privileged', 'privileged', 'in_owner', 'bypass'].map((n) => `DROP ROLE IF EXISTS ${role(n)};`).join('\n'),
+      ['grant_all', 'upper_default', 'in_group', 'group', 'defaulted', 'in_privileged', 'privileged', 'in_owner', 'bypass'].map((n) => `DROP ROLE IF EXISTS ${role(n)};`).join('\n'),
     );
   });
 
@@ -287,6 +288,16 @@ ALTER ROLE ${role('upper_default')} SET "APP.TENANT_ID" = '${TENANT_A}';
   it('finds a login that belongs to a role with BYPASSRLS', async () => {
     const gaps = await loginGaps(role('in_privileged'));
     assert.ok(gaps.some((g) => g.check === 'login_can_become_privileged_role' && g.object === role('privileged')), describeGaps(gaps));
+  });
+
+  it('finds a login granted ALL on a tenant table, because it can TRUNCATE', async () => {
+    await db.migrate(`GRANT ALL ON note TO ${role('grant_all')};`);
+    const gaps = await loginGaps(role('grant_all'));
+    assert.ok(has(gaps, 'login_can_truncate_tenant_table', 'note'), describeGaps(gaps));
+  });
+
+  it('does not report a login with select, insert, update and delete', async () => {
+    assert.ok(!(await loginGaps(ROLES.service)).some((g) => g.check === 'login_can_truncate_tenant_table'));
   });
 
   it('finds a default tenant set on the login itself', async () => {
