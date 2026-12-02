@@ -129,6 +129,8 @@ between clients.
 - **A foreign table** holding tenant rows.
 - **Tenant tables in a schema the check wasn't told about** that the
   login's `search_path` reaches: list every schema handlers can reach.
+  This includes an inheritance parent in such a schema: a login granted
+  TRUNCATE on the parent can empty walled child tables.
 
 ## Tests
 
