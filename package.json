@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "Confines each Postgres transaction to one tenant, user and set of roles, and checks at startup that every tenant table is walled off by row-level security",
+  "license": "MIT",
   "type": "module",
   "engines": {
     "node": ">=22.15"
