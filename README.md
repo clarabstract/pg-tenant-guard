@@ -144,3 +144,39 @@ The database tests start one embedded PostgreSQL 18 cluster per run (data
 in `.data`, `TEMP` in `.tmp`), give each test file its own database, and
 stop the cluster with `pg_ctl stop -m fast`. They need Node 24 or later for
 `--test-global-setup`; the package itself needs Node 22.15.
+
+### Running the tests against an external database or a pooler
+
+This is for checking how the guard behaves through a transaction-mode pooler
+such as a Neon `-pooler` endpoint. It is not part of the normal run. Set both
+variables, then run the database tests:
+
+| Variable | What to set it to |
+| --- | --- |
+| `GUARD_TEST_ADMIN_URL` | A **direct** (not pooled) `postgres://` URL for a login that can `CREATE DATABASE` and `CREATE ROLE` (on Neon, the project's owner role). Used for setup, cleanup and everything the tests do as the owner or superuser. |
+| `GUARD_TEST_APP_URL` | The **pooled** URL. Only its host, port and `sslmode` are used: the guarded service login is a role the tests create, and it connects to this endpoint. Its user and password are ignored. |
+
+With neither set, the embedded cluster is used exactly as before. Setting
+only one is an error. URLs and passwords are never printed.
+
+```
+GUARD_TEST_ADMIN_URL=postgres://... GUARD_TEST_APP_URL=postgres://...-pooler... npm test
+```
+
+Every database and login the run creates is named `gt<8 hex>_...`, with random
+passwords for the owner and service logins, and is dropped at the end, also
+when tests fail. The cleanup drops only names that carry that run's prefix.
+If the process is killed mid-run, remove the leftovers named `gt<hex>_*` by hand.
+
+What to expect:
+
+- Only the service login goes through the pooled endpoint; the owner, the
+  admin and the per-test logins connect directly.
+- The admin login is not a real superuser on a hosted project. It is granted
+  membership of the table-owner login so it can seed and truncate, and it needs
+  `BYPASSRLS` for those writes to pass the forced policies. The test
+  "finds a superuser login" is expected to fail there.
+- Tests that rely on one physical connection staying with one client (the
+  `max: 1` same-backend checks) or on connection startup parameters
+  (`app.tenant_id` as a connection option) may fail through a transaction-mode
+  pooler. Those failures are the information the run is for.
