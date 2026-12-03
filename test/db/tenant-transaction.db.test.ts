@@ -137,7 +137,10 @@ describe('tenantTransaction against Postgres', () => {
 
   it('fails, rather than returning rows, on a fresh connection that never had a tenant', async () => {
     const fresh = db.connect(ROLES.service, { max: 1 });
-    assert.equal(await pgCode(fresh`select * from note`), '42704');
+    // 42704: the setting was never made. Through a transaction-mode pooler the backend may have
+    // run a tenant's transaction before, which leaves the setting empty (22P02 on the uuid cast).
+    // Either way the query fails and returns no rows.
+    assert.ok(['42704', '22P02'].includes((await pgCode(fresh`select * from note`)) ?? ''));
   });
 
   it('lets a policy finer than the tenant use the user and roles, with no change to the query', async () => {

@@ -104,11 +104,30 @@ Nothing beyond the tables, policies and grants is needed in the database.
 
 ## Connection poolers
 
-Connect directly, or through a pooler in session mode. A transaction-mode
-pooler (PgBouncer's `pool_mode = transaction`, a Neon `-pooler` endpoint) is
-not supported: the guard prepares its queries, and its check for temporary
-tables and held cursors is about the session, which such a pooler shares
-between clients.
+Connect directly, through a pooler in session mode, or through a
+transaction-mode pooler (PgBouncer's `pool_mode = transaction`, a Neon
+`-pooler` endpoint) that supports protocol-level prepared statements, since
+the guard prepares its queries. The tenant settings are transaction-local, and
+the closing check for temporary tables and held cursors runs inside the
+transaction, on the connection the pooler has pinned to it, so work that leaves
+either behind is still refused and rolled back.
+
+Tested: on 3 December 2026 the database tests were run with the service login
+on a Neon `-pooler` endpoint (PgBouncer, transaction mode). The tenant,
+temporary table, held cursor, session setting, tenant switch, prepared
+statement and concurrent tenant tests passed. Not tested:
+
+- other poolers, or any other Neon configuration;
+- `findWallGaps` through a pooler. Run it on a direct connection, as the
+  tests do.
+
+Through a pooler, a backend may already have run a tenant's transaction, so a
+query run outside `tenantTransaction` fails with `22P02` (invalid input for
+uuid) instead of `42704` (the setting doesn't exist). It fails either way and
+returns no rows.
+
+The `findWallGaps` tests can't run on Neon, because they set `app.*` defaults
+on roles, which Neon's admin role may not do.
 
 ## What this does not stop
 
