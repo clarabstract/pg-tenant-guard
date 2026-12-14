@@ -179,7 +179,10 @@ unique_index as (
   from pg_catalog.pg_index i
   join pg_catalog.pg_class ic on ic.oid = i.indexrelid
   where i.indisunique and i.indrelid in (select oid from tenant_table)
-    and not exists (select 1 from pg_catalog.pg_constraint con where con.conindid = i.indexrelid)
+    -- An index a constraint of this table is built on is reported as that constraint. A foreign
+    -- key elsewhere that points at the index also names it in conindid, and doesn't count.
+    and not exists (select 1 from pg_catalog.pg_constraint con
+                    where con.conindid = i.indexrelid and con.conrelid = i.indrelid and con.contype in ('p', 'u', 'x'))
 ),
 view_dep (view_oid, base_oid) as (
   select distinct r.ev_class, d.refobjid

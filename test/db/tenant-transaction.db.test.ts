@@ -348,6 +348,53 @@ describe('tenantTransaction: what the third review found', () => {
     await superuser`truncate note, note_tag`;
   });
 
+  it("refuses work that rolls back through the client's own tx.rollback()", async () => {
+    const one = db.connect(ROLES.service, { max: 1 });
+    type Client = { rollback(): Promise<void>; prepare(name: string): void };
+    const rolledBack = (after: (tx: Sql) => Promise<unknown>) =>
+      reason(tenantTransaction(one, A, async (tx) => {
+        await tx`insert into note (body) values ('gone')`;
+        await (tx as unknown as Client).rollback();
+        return after(tx as unknown as Sql);
+      }));
+    assert.equal(await rolledBack(async () => 'nothing after'), 'transaction_ended');
+    assert.equal(await rolledBack((tx) => tx`select 1`.catch(() => 'caught')), 'transaction_ended');
+    const rows = await superuser`select body from note`;
+    assert.deepEqual(rows.map((r) => r.body), []);
+    const again = await tenantTransaction(one, A, (tx) => tx`select count(*)::int n from note`);
+    assert.equal(again[0]?.n, 0, 'the connection is still usable');
+  });
+
+  it('refuses work that asks the client to prepare the transaction instead of committing it', async () => {
+    const one = db.connect(ROLES.service, { max: 1 });
+    await assert.rejects(
+      tenantTransaction(one, A, async (tx) => {
+        await tx`insert into note (body) values ('prepared?')`;
+        (tx as unknown as { prepare(name: string): void }).prepare('held');
+      }),
+      /can not be prepared/,
+    );
+    const [found] = await superuser`select (select count(*)::int from note) notes, (select count(*)::int from pg_prepared_xacts where gid = 'held') held`;
+    assert.deepEqual({ ...found }, { notes: 0, held: 0 });
+  });
+
+  it("rejects with the work's own error when that is the aborted-transaction error of a later query", async () => {
+    const one = db.connect(ROLES.service, { max: 1 });
+    let later: unknown;
+    await assert.rejects(
+      tenantTransaction(one, A, async (tx) => {
+        await tx`select 1 / 0`.catch(() => {});
+        try {
+          await tx`select 1`;
+        } catch (error) {
+          later = error;
+          throw error;
+        }
+      }),
+      (error: unknown) => error === later && (error as { code?: string }).code === '25P02',
+    );
+  });
+
   it('says nothing is left undone when the work changed a setting but kept its transaction', async () => {
     await assert.rejects(
       tenantTransaction(db.connect(ROLES.service), A, (tx) => tx`select set_config('app.roles', 'ADMIN', true)`),

@@ -132,6 +132,10 @@ CREATE TABLE t_keys_ok (tenant_id uuid NOT NULL, id uuid NOT NULL, code text NOT
   PRIMARY KEY (tenant_id, id), EXCLUDE USING gist (tenant_id WITH =, during WITH &&));
 CREATE UNIQUE INDEX t_keys_ok_code ON t_keys_ok (tenant_id, code) INCLUDE (during);${walled('t_keys_ok')}
 
+CREATE TABLE t_index_referenced (tenant_id uuid NOT NULL, id uuid NOT NULL, code text NOT NULL, PRIMARY KEY (tenant_id, id));
+CREATE UNIQUE INDEX t_index_referenced_code ON t_index_referenced (code);${walled('t_index_referenced')}
+CREATE TABLE t_refers_to_index (tenant_id uuid NOT NULL, id uuid NOT NULL, code text REFERENCES t_index_referenced (code), PRIMARY KEY (tenant_id, id));${walled('t_refers_to_index')}
+
 CREATE TABLE g_inherited (id uuid NOT NULL, body text);
 CREATE TABLE t_inherits_global (tenant_id uuid NOT NULL, PRIMARY KEY (tenant_id, id)) INHERITS (g_inherited);${walled('t_inherits_global')}
 CREATE TABLE t_inherits_tenant () INHERITS (t_inherits_global);
@@ -169,6 +173,8 @@ CREATE MATERIALIZED VIEW mv_note AS SELECT * FROM note WITH NO DATA;
       ['global_table_references_tenant_table', 'public.g_points_at_tenant', 'a global table referencing a tenant table'],
       ['unique_index_without_tenant', 'public.t_unique_include', 'a unique index with tenant_id only as an INCLUDE column'],
       ['exclusion_without_tenant', 'public.t_exclusion_not_equal', 'an exclusion constraint comparing tenant_id with <>'],
+    ['unique_index_without_tenant', 'public.t_index_referenced.t_index_referenced_code', 'a unique index without the tenant that a foreign key points at'],
+    ['foreign_key_without_tenant', 'public.t_refers_to_index', 'the foreign key that points at it'],
       ['global_table_inherited_by_tenant_table', 'public.g_inherited', 'a global table that a tenant table inherits from, at any depth'],
       ['view_without_security_invoker', 'public.v_no_invoker', 'a view without security_invoker'],
       ['view_without_security_invoker', 'public.v_invoker_off', 'a view with security_invoker = false'],

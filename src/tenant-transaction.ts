@@ -167,26 +167,54 @@ export async function tenantTransaction<T>(sql: Sql, scope: TenantScope, work: (
   const userId = scope.userId.toLowerCase();
   const roles = scope.roles.join(',');
   const searchPath = [...(scope.schemas ?? DEFAULT_SCHEMAS).map(quoteIdentifier), 'pg_temp'].join(', ');
-  let closingError: unknown;
+  // What the callback below threw. postgres.js replaces a 25P02 error thrown
+  // from it (the work's own, or the closing check's when a query in the work
+  // left the transaction aborted) with the error of the earlier failed query,
+  // which the work had caught. The caller gets the one thrown.
+  let thrown: { error: unknown } | undefined;
   try {
     const result = await sql.begin(scope.readOnly ? 'read only' : 'read write', async (tx) => {
-      const [opened] = await tx.unsafe<{ xact_start: string }[]>(OPENING_SQL, [searchPath, tenantId, userId, roles], PREPARED);
-      // postgres.js queries run only when awaited; an array of them is run as sql.begin would.
-      const out: unknown = work(tx);
-      const value = (Array.isArray(out) ? await Promise.all(out) : await out) as T;
-      const [closing] = await tx.unsafe<ClosingState[]>(CLOSING_SQL, [], PREPARED).catch((error: unknown) => {
-        closingError = error;
+      try {
+        const [opened] = await tx.unsafe<{ xact_start: string }[]>(OPENING_SQL, [searchPath, tenantId, userId, roles], PREPARED);
+        const ended = guardClientEnd(tx);
+        // postgres.js queries run only when awaited; an array of them is run as sql.begin would.
+        const out: unknown = work(tx);
+        const value = (Array.isArray(out) ? await Promise.all(out) : await out) as T;
+        if (ended()) throw new TenantTransactionError('transaction_ended');
+        const [closing] = await tx.unsafe<ClosingState[]>(CLOSING_SQL, [], PREPARED);
+        const reason = failure(closing, { tenantId, userId, roles, xactStart: opened?.xact_start });
+        if (reason) throw new TenantTransactionError(reason);
+        return value;
+      } catch (error) {
+        thrown = { error };
         throw error;
-      });
-      const reason = failure(closing, { tenantId, userId, roles, xactStart: opened?.xact_start });
-      if (reason) throw new TenantTransactionError(reason);
-      return value;
+      }
     });
     return result as T;
   } catch (error) {
-    // When the closing check fails because a query in the work left the
-    // transaction aborted (25P02), postgres.js rejects with that earlier
-    // query's error, which the work had caught. Give the check's own.
-    throw closingError ?? error;
+    throw thrown ? thrown.error : error;
   }
+}
+
+/**
+ * postgres.js gives a transaction two ways to end other than by SQL, which the
+ * closing check can't see. `tx.rollback()` rolls back at once: it still does,
+ * and the returned function then says so, for `transaction_ended`.
+ * `tx.prepare()` makes postgres.js run `PREPARE TRANSACTION` in place of
+ * `COMMIT`, so nothing would be committed: it is refused.
+ */
+function guardClientEnd(tx: TransactionSql): () => boolean {
+  const client = tx as unknown as { rollback?: () => unknown; prepare?: (name: string) => void };
+  let ended = false;
+  const rollback = client.rollback;
+  if (typeof rollback === 'function') {
+    client.rollback = () => {
+      ended = true;
+      return rollback();
+    };
+  }
+  client.prepare = () => {
+    throw new Error('A tenant transaction can not be prepared for a two-phase commit');
+  };
+  return () => ended;
 }
