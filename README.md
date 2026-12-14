@@ -10,18 +10,19 @@
 
 Confines a Postgres transaction to one tenant, user and set of roles,
 read-only on request, and checks at startup that every tenant table is
-walled off by row-level security and that the login doesn't skip the wall.
-It takes a [postgres.js](https://github.com/porsager/postgres) pool and
-names nothing above it.
+walled off by row-level security and that the login can't see past the wall
+or make a table. It takes a [postgres.js](https://github.com/porsager/postgres)
+pool and names nothing above it.
 
 It guards against a service author's mistakes: a query that forgets the
-tenant, a table without the policy, a login that owns its tables. Handler
-code and the service's database are trusted; SQL written to get round the
-wall is not something it tries to stop.
+tenant, a table without the policy, a login that owns its tables, something
+an earlier client left on a pooled connection. Handler code and the
+service's database are trusted; SQL written to get round the wall is not
+something it tries to stop.
 
 It needs PostgreSQL 15 or later (the wall check reports an older server as
-`server_version_unsupported` and checks nothing else), and a direct or
-session-pooled connection: see "Connection poolers" below.
+`server_version_unsupported` and checks nothing else). It works on a direct
+connection and through a pooler: see "Connection poolers" below.
 
 ## Usage
 
@@ -31,7 +32,7 @@ import { tenantTransaction, assertTenantWall } from 'pg-tenant-guard';
 
 const sql = postgres(process.env.DATABASE_URL); // a login that owns no tables
 
-await assertTenantWall(sql); // throws TenantWallError naming every gap
+await assertTenantWall(sql); // rejects with TenantWallError naming every gap
 
 const rows = await tenantTransaction(
   sql,
@@ -40,40 +41,76 @@ const rows = await tenantTransaction(
 );
 ```
 
-`tenantTransaction` opens `BEGIN READ ONLY` or `BEGIN READ WRITE`, sets
-`app.tenant_id`, `app.user_id` and `app.roles` (comma-separated) with
-`set_config(..., true)`, so none of them outlives the transaction, and runs
-the work. It commits when the work resolves and rolls back when it throws.
+## `tenantTransaction(sql, scope, work)`
 
-Before committing it reads the state back and refuses, rolling back, with
-`TenantTransactionError` if:
+Opens `BEGIN READ ONLY` or `BEGIN READ WRITE` and, in its first statement,
+sets all of these with `set_config(..., true)`, so none outlives the
+transaction:
 
-- the three settings are not the ones it set;
-- it is no longer the same transaction (the transaction's start time has
-  changed: the work ran `COMMIT` or `ROLLBACK`);
-- a temporary table exists, even one made `ON COMMIT DROP` (drop it before
-  the work returns), or a `WITH HOLD` cursor is open. Both outlive the
-  transaction, so the next caller on the connection could read this
-  tenant's rows from them.
+- `app.tenant_id`, `app.user_id` (lower-case UUIDs) and `app.roles`
+  (comma-separated, `''` for none), exported as `SETTINGS`;
+- `search_path`: `scope.schemas` in order (default `['public']`), each quoted
+  as an identifier, then `pg_temp`, so a temporary table is never found before
+  a real one of the same name;
+- `role = none`, so the work runs as the login itself, whatever `SET ROLE` an
+  earlier client left on the connection.
+
+It then runs the work, commits when it resolves and rolls back when it
+rejects, with the work's own error.
+
+Before committing it reads the state back and refuses, rolling back, with a
+`TenantTransactionError` whose `reason` is the first of these that applies:
+
+- `transaction_ended`: it is no longer the same transaction (the work ran
+  `COMMIT` or `ROLLBACK`). What the work wrote before and after is not undone;
+- `scope_changed`: one of the three settings is not the value set;
+- `temporary_table_left`: a temporary table exists in the session, even one
+  made `ON COMMIT DROP` (drop it before the work returns);
+- `held_cursor_left`: a `WITH HOLD` cursor is open.
+
+A temporary table or held cursor would outlive the transaction, so the next
+caller given the connection could read this tenant's rows from it.
+
+When the work resolves although a query in it failed, the transaction is
+aborted: it is rolled back and the rejection is the `25P02` error Postgres
+gives the closing check.
+
+A scope that isn't safe to set is refused with `InvalidTenantScopeError`
+before anything is sent: a tenant or user that isn't a UUID, a role that is
+empty or has a comma, an empty `schemas` list, or a schema name that is empty
+or starts with `pg_`.
 
 A transaction costs four round trips plus the work's own: `BEGIN`, the
-settings query, the closing check and `COMMIT`. Both guard queries are
+opening statement, the closing check and `COMMIT`. Both guard queries are
 prepared. Temporary tables are counted only when the session has a
-temporary schema. A scope that isn't safe to set (a tenant that isn't a
-UUID, a role with a comma) is refused before anything is sent.
+temporary schema.
 
-`findWallGaps(sql, { schemas? })` returns the gaps instead of throwing.
-Run either as the service's own login, outside a transaction. An empty
-`schemas` list or a schema that doesn't exist is refused with an error
-rather than checking nothing.
+## `assertTenantWall(sql)`
 
-## What the wall check looks for
+Run it as the service's own login, at startup, before serving anything. It
+resolves when it finds no gap and rejects with a `TenantWallError` otherwise:
+`gaps` lists every gap (`check`, `kind`, `object`, `detail`, `message`), sorted
+by `check` and then `object`, and `login` is the `session_user` it ran as.
 
-Every ordinary or partitioned table with a `tenant_id` column in the
-schemas checked, and every partition and inheritance child of one in any
-schema, must have:
+It runs in one read-only transaction on one connection, with the
+`search_path` pinned to `pg_catalog` for that transaction and every catalog
+table and function named with its schema, so a `search_path` or a temporary
+table left on the connection can't change what it reads. Tables, views and
+schemas are named schema-qualified and quoted as Postgres would quote them.
 
-- row-level security enabled and forced;
+It checks whatever database and login that connection reaches. Proving that
+this is the database and login the service's transactions use is the
+caller's job.
+
+### Tables
+
+A tenant table is every ordinary, partitioned or foreign table with a
+`tenant_id` column in any schema but `pg_catalog`, `information_schema` and
+the TOAST and temporary schemas, and every partition and inheritance child of
+one. Each must have:
+
+- row-level security enabled and forced (a foreign table can't, so one is
+  always reported);
 - `tenant_id` of type `uuid`;
 - a restrictive policy for all commands and all roles whose `USING` is
   exactly `tenant_id = current_setting('app.tenant_id')::uuid`, with no
@@ -87,18 +124,42 @@ And:
 
 - no view over a tenant table without `security_invoker`, at any depth,
   and no materialized view over a tenant table, at any depth;
-- no table without `tenant_id` that references a tenant table;
+- no table that isn't a tenant table with a foreign key to one;
 - no table without `tenant_id` that a tenant table inherits from: reading
   the parent returns the children's rows under the parent's rules.
 
-The login (`session_user` and `current_user`) must not be a superuser or
-have `BYPASSRLS`, belong to a role that is or has, or own a tenant table or
-belong to the role that does, and it must not hold `TRUNCATE` on a tenant
-table, directly or through a role it can become (row-level security doesn't
-apply to `TRUNCATE`, so a handler's truncate would empty every tenant's rows;
-grant `SELECT, INSERT, UPDATE, DELETE`, not `ALL`). It must not have an `app.*` default from
-`ALTER ROLE`/`ALTER DATABASE`, and its session must not already carry an
-`app.*` setting.
+For example:
+
+```sql
+create policy tenant_wall on item as restrictive for all to public
+  using (tenant_id = current_setting('app.tenant_id')::uuid);
+```
+
+beside the permissive policies that let rows through.
+
+### The login
+
+The login is `session_user`. Its roles are itself and every role it is a
+member of, directly or indirectly, whether or not it inherits that role's
+rights. A role holds a privilege when it was granted to the role or to
+`PUBLIC`, or the role owns the object. The check reports:
+
+- `login_role_switched`: `current_user` is not `session_user`;
+- `login_is_superuser`, `login_bypasses_rls`, and
+  `login_can_become_privileged_role` for another of its roles that is a
+  superuser or has `BYPASSRLS`;
+- `login_owns_or_is_member_of_owner`: one of its roles owns a tenant table;
+- `login_can_truncate_tenant_table`: row-level security doesn't apply to
+  `TRUNCATE`, so grant `SELECT, INSERT, UPDATE, DELETE`, not `ALL`;
+- `login_can_create_temporary_tables`: `TEMPORARY` on the database. `PUBLIC`
+  has it by default, so it must be revoked:
+  `revoke temporary on database <name> from public`;
+- `login_can_create_schema`: `CREATE` on the database;
+- `login_can_create_in_schema`: `CREATE` on any schema;
+- `login_has_app_setting_default`: an `ALTER ROLE` or `ALTER DATABASE`
+  default for an `app.*` setting applies to one of its roles here;
+- `session_has_app_setting`: one of the three settings already has a value in
+  the session.
 
 Nothing beyond the tables, policies and grants is needed in the database.
 
@@ -107,49 +168,56 @@ Nothing beyond the tables, policies and grants is needed in the database.
 Connect directly, through a pooler in session mode, or through a
 transaction-mode pooler (PgBouncer's `pool_mode = transaction`, a Neon
 `-pooler` endpoint) that supports protocol-level prepared statements, since
-the guard prepares its queries. The tenant settings are transaction-local, and
-the closing check for temporary tables and held cursors runs inside the
-transaction, on the connection the pooler has pinned to it, so work that leaves
-either behind is still refused and rolled back.
+`tenantTransaction` prepares its two queries. Everything it sets is
+transaction-local, and its first statement replaces whatever role,
+`search_path` or `app.*` value another client left on the server connection.
+The closing check runs inside the transaction, on the connection the pooler
+has pinned to it, so work that leaves a temporary table or held cursor behind
+is still refused and rolled back.
 
-Tested: on 3 December 2026 the database tests were run with the service login
-on a Neon `-pooler` endpoint (PgBouncer, transaction mode). The tenant,
-temporary table, held cursor, session setting, tenant switch, prepared
-statement and concurrent tenant tests passed. Not tested:
+`assertTenantWall` sends plain queries in one transaction, so it stays on
+one server connection through a transaction-mode pooler too.
 
-- other poolers, or any other Neon configuration;
-- `findWallGaps` through a pooler. Run it on a direct connection, as the
-  tests do.
+Tested: on 3 December 2026 an earlier version's database tests were run with
+the service login on a Neon `-pooler` endpoint (PgBouncer, transaction mode).
+The tenant, temporary table, held cursor, session setting, tenant switch,
+prepared statement and concurrent tenant tests passed. Not tested:
+
+- this version through any pooler: the pinned `search_path`, the role reset
+  and the wall check have only been run on direct connections;
+- other poolers, or any other Neon configuration.
 
 Through a pooler, a backend may already have run a tenant's transaction, so a
 query run outside `tenantTransaction` fails with `22P02` (invalid input for
 uuid) instead of `42704` (the setting doesn't exist). It fails either way and
 returns no rows.
 
-The `findWallGaps` tests can't run on Neon, because they set `app.*` defaults
-on roles, which Neon's admin role may not do.
+The wall check's login tests can't run on Neon, because they set `app.*`
+defaults on roles, which Neon's admin role may not do.
 
 ## What this does not stop
 
 - **Work that ends its own transaction.** Work that runs `COMMIT` keeps
-  what it wrote, before and after; the guard reports it but can't undo it.
+  what it wrote, before and after; the guard reports it but can't undo it,
+  and what it runs after is outside the read-only and tenant settings.
 - **A tenant switch undone inside the transaction.** Work that sets
   `app.tenant_id` to something else, uses it, and sets it back is not seen:
   the guard compares only the start and the end.
-- **Session state other than temporary tables and held cursors**, such as
-  a `SET ROLE` or `SET search_path` the work makes and commits. Handlers
-  are trusted not to. (A prepared statement carries no rows: policies run
-  with the next transaction's settings.)
+- **Session state the work sets and commits**, other than temporary tables
+  and held cursors, such as an advisory lock. A session-level `SET ROLE` or
+  `SET search_path` doesn't reach the next tenant transaction, which sets
+  its own. Handlers are trusted not to. (A prepared statement carries no
+  rows: policies run with the next transaction's settings.)
 - **Data copied out of the wall** by a migration or a privileged job into
   a table without `tenant_id`, a file or another database.
-- **Code the check can't read**, such as function bodies.
-- **A `SECURITY DEFINER` function or a rule** owned by a role the wall
-  doesn't hold: it runs with its owner's rights.
-- **A foreign table** holding tenant rows.
-- **Tenant tables in a schema the check wasn't told about** that the
-  login's `search_path` reaches: list every schema handlers can reach.
-  This includes an inheritance parent in such a schema: a login granted
-  TRUNCATE on the parent can empty walled child tables.
+- **Function bodies, `SECURITY DEFINER` functions and rules.** They get
+  round the forced policy only when a superuser or a `BYPASSRLS` role owns
+  them and the author chose definer rights.
+- **A wall check run against another database or login** than the one the
+  service's transactions use. Matching the two is the caller's job.
+- **Work that caught a failed query and recovered with its own `SAVEPOINT`
+  SQL.** postgres.js still rolls the transaction back and rejects with the
+  caught error; use `tx.savepoint()` instead.
 
 ## Tests
 
@@ -199,3 +267,6 @@ What to expect:
   `max: 1` same-backend checks) or on connection startup parameters
   (`app.tenant_id` as a connection option) may fail through a transaction-mode
   pooler. Those failures are the information the run is for.
+- The service login is given `TEMPORARY` on one test database, and the tests
+  that leave a `SET ROLE`, a `search_path` or a temporary table on a
+  connection before the next transaction assume the same backend.

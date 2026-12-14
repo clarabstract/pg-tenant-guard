@@ -311,6 +311,8 @@ export async function createTestDatabase(label: string): Promise<TestDatabase> {
   const admin = su(adminDb);
   try {
     await admin.unsafe(`create database ${name} owner ${ROLES.owner}`);
+    // PUBLIC may create temporary tables by default, which the wall check refuses.
+    await admin.unsafe(`revoke temporary on database ${name} from public`);
   } finally {
     await admin.end();
   }

@@ -7,65 +7,56 @@ export const SETTINGS = {
   roles: 'app.roles',
 } as const;
 
-/** Who a transaction runs for. All three are set on every transaction, never only some. */
+/** What one tenant transaction is confined to. */
 export interface TenantScope {
-  /** The tenant's UUID, in the standard 36-character text form. */
-  tenantId: string;
-  /** The user's UUID, in the standard 36-character text form. */
-  userId: string;
-  /** The user's roles in that tenant. Stored comma-separated, so a role can't contain a comma. */
-  roles: readonly string[];
-  /** Run where no write can succeed: `BEGIN READ ONLY`. */
-  readOnly?: boolean;
+  /** The tenant's UUID: 32 hex digits in the 8-4-4-4-12 form, any case, any version. */
+  readonly tenantId: string;
+  /** The user's UUID, in the same form as `tenantId`. */
+  readonly userId: string;
+  /** The user's roles in the tenant, each a non-empty string with no comma. May be empty. */
+  readonly roles: readonly string[];
+  /** Open the transaction read-only. Default `false`. */
+  readonly readOnly?: boolean;
+  /**
+   * The schemas unqualified names resolve in, in order. At least one, each a
+   * non-empty string; none may start with `pg_`. Default `['public']`.
+   */
+  readonly schemas?: readonly string[];
+}
+
+/** Why `tenantTransaction` refused work it had run. When more than one applies, the first in this order. */
+export type TenantTransactionFailure = 'transaction_ended' | 'scope_changed' | 'temporary_table_left' | 'held_cursor_left';
+
+const FAILURE_TEXT: Record<TenantTransactionFailure, string> = {
+  transaction_ended:
+    'the work ended its transaction itself (COMMIT or ROLLBACK). What it wrote before and after is not undone',
+  scope_changed: 'app.tenant_id, app.user_id or app.roles no longer holds the value set. Everything the work wrote was rolled back',
+  temporary_table_left:
+    'a temporary table exists in the session, which the next caller given the connection could read. Everything the work wrote was rolled back',
+  held_cursor_left:
+    'a WITH HOLD cursor is open, which the next caller given the connection could fetch from. Everything the work wrote was rolled back',
+};
+
+/** Rejected by `tenantTransaction`, before anything is sent, when the scope can't be set safely. The message names the field. */
+export class InvalidTenantScopeError extends Error {
+  override readonly name = 'InvalidTenantScopeError' as const;
+  constructor(message: string) {
+    super(message);
+  }
+}
+
+/** Rejected by `tenantTransaction` when the work left its scope. Rolled back, except as `transaction_ended` says. */
+export class TenantTransactionError extends Error {
+  override readonly name = 'TenantTransactionError' as const;
+  readonly reason: TenantTransactionFailure;
+  constructor(reason: TenantTransactionFailure, message?: string) {
+    super(message ?? `The work left its scope (${reason}): ${FAILURE_TEXT[reason]}`);
+    this.reason = reason;
+  }
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-/** Thrown before any SQL is sent when a scope can't be set safely. */
-export class InvalidTenantScopeError extends Error {
-  override name = 'InvalidTenantScopeError';
-}
-
-/**
- * Thrown when the work changed the tenant, user or roles, ended the
- * transaction, or left a temporary table or WITH HOLD cursor that would
- * outlive it. The transaction is rolled back.
- */
-export class TenantTransactionError extends Error {
-  override name = 'TenantTransactionError';
-}
-
-interface ScopeState {
-  tenant_id: string | null;
-  user_id: string | null;
-  roles: string | null;
-  /** When the current transaction started, in seconds since the epoch to the microsecond: only a new transaction changes it. */
-  xact_start: string;
-  temp_tables: number;
-  held_cursors: number;
-}
-
-// Sets the scope and marks the transaction by its start time, which SQL
-// can't set: a COMMIT or ROLLBACK in the work, followed by anything at all,
-// gives a new one.
-const OPENING_SQL = `
-  select set_config($1, $2, true), set_config($3, $4, true), set_config($5, $6, true),
-         extract(epoch from transaction_timestamp()) as xact_start`;
-
-// Run as the last query inside the transaction. Temporary tables are counted
-// only when the session has a temporary schema, so a session that never made
-// one pays nothing for the catalog read.
-const CLOSING_SQL = `
-  select current_setting('app.tenant_id', true) as tenant_id,
-         current_setting('app.user_id', true) as user_id,
-         current_setting('app.roles', true) as roles,
-         extract(epoch from transaction_timestamp()) as xact_start,
-         case when pg_my_temp_schema() = 0 then 0
-              else (select count(*) from pg_class where relnamespace = pg_my_temp_schema()) end::int as temp_tables,
-         (select count(*) from pg_cursors where is_holdable)::int as held_cursors`;
-
-// Parsed and planned once per connection rather than once per transaction.
-const PREPARED = { prepare: true, simple: false } as const;
+const DEFAULT_SCHEMAS: readonly string[] = ['public'];
 
 function checkScope(scope: TenantScope): void {
   if (scope === null || typeof scope !== 'object') throw new InvalidTenantScopeError('A tenant scope is required');
@@ -78,67 +69,124 @@ function checkScope(scope: TenantScope): void {
   if (!Array.isArray(scope.roles)) throw new InvalidTenantScopeError('roles must be an array');
   for (const role of scope.roles) {
     if (typeof role !== 'string' || role.length === 0 || role.includes(',')) {
-      throw new InvalidTenantScopeError('each role must be a non-empty string without commas');
+      throw new InvalidTenantScopeError('roles: each role must be a non-empty string without commas');
     }
   }
   if (scope.readOnly !== undefined && typeof scope.readOnly !== 'boolean') {
     throw new InvalidTenantScopeError('readOnly must be a boolean');
   }
+  if (scope.schemas !== undefined) {
+    if (!Array.isArray(scope.schemas) || scope.schemas.length === 0) {
+      throw new InvalidTenantScopeError('schemas must be an array naming at least one schema');
+    }
+    for (const schema of scope.schemas) {
+      if (typeof schema !== 'string' || schema.length === 0 || schema.startsWith('pg_')) {
+        throw new InvalidTenantScopeError('schemas: each schema must be a non-empty string that does not start with pg_');
+      }
+    }
+  }
+}
+
+function quoteIdentifier(name: string): string {
+  return `"${name.replaceAll('"', '""')}"`;
+}
+
+// The transaction's first statement. Every name is schema-qualified because it
+// is parsed under whatever search_path an earlier client left on the
+// connection. It resets the role, pins the search_path, sets the scope, and
+// marks the transaction by its start time, which SQL can't set: a COMMIT or
+// ROLLBACK in the work, followed by anything at all, gives a new one.
+const OPENING_SQL = `
+  select pg_catalog.set_config('role', 'none', true),
+         pg_catalog.set_config('search_path', $1, true),
+         pg_catalog.set_config('${SETTINGS.tenantId}', $2, true),
+         pg_catalog.set_config('${SETTINGS.userId}', $3, true),
+         pg_catalog.set_config('${SETTINGS.roles}', $4, true),
+         extract(epoch from pg_catalog.transaction_timestamp()) as xact_start`;
+
+// Run as the last query inside the transaction. Temporary tables are counted
+// only when the session has a temporary schema, so a session that never made
+// one pays nothing for the catalog read.
+const CLOSING_SQL = `
+  select pg_catalog.current_setting('${SETTINGS.tenantId}', true) as tenant_id,
+         pg_catalog.current_setting('${SETTINGS.userId}', true) as user_id,
+         pg_catalog.current_setting('${SETTINGS.roles}', true) as roles,
+         extract(epoch from pg_catalog.transaction_timestamp()) as xact_start,
+         case when pg_catalog.pg_my_temp_schema() = 0 then 0
+              else (select pg_catalog.count(*) from pg_catalog.pg_class c
+                    where c.relnamespace = pg_catalog.pg_my_temp_schema() and c.relkind in ('r', 'p')) end::int as temp_tables,
+         (select pg_catalog.count(*) from pg_catalog.pg_cursors c where c.is_holdable)::int as held_cursors`;
+
+// Parsed and planned once per connection rather than once per transaction.
+const PREPARED = { prepare: true, simple: false } as const;
+
+interface ClosingState {
+  tenant_id: string | null;
+  user_id: string | null;
+  roles: string | null;
+  /** When the current transaction started, in seconds since the epoch to the microsecond. */
+  xact_start: string;
+  temp_tables: number;
+  held_cursors: number;
+}
+
+interface Opened {
+  tenantId: string;
+  userId: string;
+  roles: string;
+  xactStart: string | undefined;
+}
+
+function failure(state: ClosingState | undefined, opened: Opened): TenantTransactionFailure | undefined {
+  if (!state || state.xact_start !== opened.xactStart) return 'transaction_ended';
+  if (state.tenant_id !== opened.tenantId || state.user_id !== opened.userId || state.roles !== opened.roles) return 'scope_changed';
+  if (state.temp_tables !== 0) return 'temporary_table_left';
+  if (state.held_cursors !== 0) return 'held_cursor_left';
+  return undefined;
 }
 
 /**
- * Runs `work` in one transaction confined to one tenant. The tenant, user and
- * roles are set with `set_config(..., true)`, so they last only until this
- * transaction ends and never carry over to the next one on the same
- * connection. The transaction commits when `work` resolves and rolls back
- * when it throws.
+ * Runs `work` in one new transaction confined to one tenant, user and set of
+ * roles, and resolves to what `work` resolves to.
  *
- * Before it commits it checks that the three settings are still the ones it
- * set, that it is still the same transaction, and that no temporary table or
- * WITH HOLD cursor exists, since either would carry this tenant's rows to the
- * next transaction on the connection. If not, it rolls back and throws
- * `TenantTransactionError`.
+ * Its first statement sets, all transaction-local: the three `SETTINGS`,
+ * `search_path` (the scope's schemas, each quoted, then `pg_temp`) and
+ * `role = none`. So nothing an earlier client left on the connection applies
+ * to `work`, and no temporary table is found by an unqualified name before a
+ * real one.
+ *
+ * When `work` resolves it checks, inside the transaction, that it is still
+ * the same transaction, that the three settings still hold the values set,
+ * and that no temporary table or `WITH HOLD` cursor exists. If so it commits;
+ * otherwise it rolls back and rejects with `TenantTransactionError`. When
+ * `work` rejects, it rolls back and rejects with `work`'s error.
  */
 export async function tenantTransaction<T>(sql: Sql, scope: TenantScope, work: (tx: TransactionSql) => Promise<T>): Promise<T> {
   checkScope(scope);
   const tenantId = scope.tenantId.toLowerCase();
   const userId = scope.userId.toLowerCase();
   const roles = scope.roles.join(',');
-  const mode = scope.readOnly ? 'read only' : 'read write';
-  const result = await sql.begin(mode, async (tx) => {
-    const [opened] = await tx.unsafe<{ xact_start: string }[]>(
-      OPENING_SQL,
-      [SETTINGS.tenantId, tenantId, SETTINGS.userId, userId, SETTINGS.roles, roles],
-      PREPARED,
-    );
-    const xactStart = opened?.xact_start;
-    // postgres.js queries run only when awaited; an array of them is run as sql.begin would.
-    const out: unknown = work(tx);
-    const value = (Array.isArray(out) ? await Promise.all(out) : await out) as T;
-    const [closing] = await tx.unsafe<ScopeState[]>(CLOSING_SQL, [], PREPARED);
-    const problem = scopeProblem(closing, { tenantId, userId, roles, xactStart });
-    if (problem) {
-      const outcome = problem === SAME_TRANSACTION
-        ? 'What it wrote before and after ending the transaction is not undone'
-        : 'Everything it wrote was rolled back';
-      throw new TenantTransactionError(`The work left its scope: ${problem}. ${outcome}`);
-    }
-    return value;
-  });
-  return result as T;
-}
-
-const SAME_TRANSACTION = 'it is no longer the same transaction';
-
-function scopeProblem(
-  state: ScopeState | undefined,
-  expected: { tenantId: string; userId: string; roles: string; xactStart: string | undefined },
-): string | undefined {
-  if (!state || state.xact_start !== expected.xactStart) return SAME_TRANSACTION;
-  if (state.tenant_id !== expected.tenantId || state.user_id !== expected.userId || state.roles !== expected.roles) {
-    return 'the tenant, user or roles are not the ones set';
+  const searchPath = [...(scope.schemas ?? DEFAULT_SCHEMAS).map(quoteIdentifier), 'pg_temp'].join(', ');
+  let closingError: unknown;
+  try {
+    const result = await sql.begin(scope.readOnly ? 'read only' : 'read write', async (tx) => {
+      const [opened] = await tx.unsafe<{ xact_start: string }[]>(OPENING_SQL, [searchPath, tenantId, userId, roles], PREPARED);
+      // postgres.js queries run only when awaited; an array of them is run as sql.begin would.
+      const out: unknown = work(tx);
+      const value = (Array.isArray(out) ? await Promise.all(out) : await out) as T;
+      const [closing] = await tx.unsafe<ClosingState[]>(CLOSING_SQL, [], PREPARED).catch((error: unknown) => {
+        closingError = error;
+        throw error;
+      });
+      const reason = failure(closing, { tenantId, userId, roles, xactStart: opened?.xact_start });
+      if (reason) throw new TenantTransactionError(reason);
+      return value;
+    });
+    return result as T;
+  } catch (error) {
+    // When the closing check fails because a query in the work left the
+    // transaction aborted (25P02), postgres.js rejects with that earlier
+    // query's error, which the work had caught. Give the check's own.
+    throw closingError ?? error;
   }
-  if (state.temp_tables !== 0) return 'a temporary table exists, which would outlive the transaction';
-  if (state.held_cursors !== 0) return 'a WITH HOLD cursor is open, which would outlive the transaction';
-  return undefined;
 }
