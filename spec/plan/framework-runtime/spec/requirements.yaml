@@ -1,0 +1,32 @@
+# Requirement statements of the framework-runtime solution, as its
+# statement script prints them. Statements only, never cases.
+tenancy:
+  caller-in-transaction: >
+    Inside every operation's transaction, the database can read the
+    caller's tenant, user and roles, so a policy finer than the
+    tenant can be added to a table without changing any handler.
+    Nothing of one caller, or of what their operation left on the
+    connection, is there for the next caller who is given the same
+    connection.
+  one-tenant-per-operation: >
+    An operation sees and changes only the rows of the tenant its
+    request is for, on every surface, even when its handler's SQL
+    forgets the tenant altogether. Handlers are trusted: this guards
+    against their mistakes, not against SQL written to get round it.
+  privileged-login-refused: >
+    A service doesn't start with a database login the tenant wall
+    doesn't hold, such as one that owns the tables or is exempt from
+    row-level security. Every operation would then see every
+    tenant's rows, and nothing would show it. The refusal says which
+    login and why.
+  unguarded-table-refused: >
+    A table that holds tenants' rows isn't served unless the wall is
+    really on it. A service author's slip, such as a policy that was
+    never forced, a key that leaves out the tenant, or a view or
+    copy that sidesteps the policy, stops the service before it
+    serves anything, naming the table and the slip, where it would
+    otherwise quietly show one household another's rows.
+transactions:
+  reads-cannot-write: >
+    An operation the schema declares as a query can't change
+    anything, even when its handler tries to.

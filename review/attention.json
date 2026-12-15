@@ -1,0 +1,159 @@
+{
+  "version": 1,
+  "reviewer": "clara",
+  "skill": "spec-component",
+  "scope": "pg-tenant-guard",
+  "rated": "2026-12-11",
+  "items": {
+    "SETTINGS": {
+      "factors": {
+        "decided": {
+          "value": "yes",
+          "origin": "specialist",
+          "why": "Security specialist decided the setting names and the outside-transaction wording; the item goes no further."
+        },
+        "uncertainty": {
+          "value": "low",
+          "why": "Specialist checked it against the security conditions and the code and corrected the wording."
+        },
+        "impact": {
+          "value": "high",
+          "why": "Every policy reads these names; a wrong one fails the wall, though a mistake here fails loudly."
+        },
+        "leverage": {
+          "value": "low",
+          "why": "Security specialist decides alone and covers the whole item; no product or usability content left."
+        }
+      },
+      "specialist": null,
+      "level": "skip",
+      "route": "reviewer",
+      "step": 1
+    },
+    "tenantTransaction": {
+      "factors": {
+        "decided": {
+          "value": "partly",
+          "origin": "specialist",
+          "why": "Specialist decided the role reset, identifier quoting and read-only wording; the aborted-transaction sentence is the writer's addition, not decided."
+        },
+        "uncertainty": {
+          "value": "medium",
+          "why": "Added sentence asserts which error an aborted transaction rejects with; nothing in src or test shows it, and it overrides the otherwise stated TenantTransactionError route."
+        },
+        "impact": {
+          "value": "medium",
+          "why": "Callers decide how to handle a failed operation from the error type; a wrong claim here misleads them but is easy to correct."
+        },
+        "leverage": {
+          "value": "low",
+          "why": "An error-type detail with no product or usability choice; the security design is already decided."
+        }
+      },
+      "specialist": null,
+      "level": "maybe",
+      "route": "reviewer",
+      "step": 3
+    },
+    "InvalidTenantScopeError": {
+      "factors": {
+        "decided": {
+          "value": "no",
+          "origin": "own",
+          "why": "Agent's own error class and constructor for bad scope input; no one decided it."
+        },
+        "uncertainty": {
+          "value": "low",
+          "why": "A plain named error for invalid input; the validation rules live in TenantScope and are stated."
+        },
+        "impact": {
+          "value": "low",
+          "why": "Only the class name and that nothing is sent; easy to change before callers exist."
+        },
+        "leverage": {
+          "value": "low",
+          "why": "No product or usability decision beyond the error's name."
+        }
+      },
+      "specialist": null,
+      "level": "skip",
+      "route": "reviewer",
+      "step": 4
+    },
+    "TenantTransactionError": {
+      "factors": {
+        "decided": {
+          "value": "partly",
+          "origin": "specialist",
+          "why": "Specialist decided the four reasons and first-listed-wins; the constructor signature and default message are the writer's addition, not decided."
+        },
+        "uncertainty": {
+          "value": "low",
+          "why": "Added constructor takes the reason and an optional message that defaults to a sentence naming it; a conventional shape."
+        },
+        "impact": {
+          "value": "low",
+          "why": "Constructor shape only matters to code building the error, mostly the package; easy to change before callers exist."
+        },
+        "leverage": {
+          "value": "low",
+          "why": "Security specialist decides alone and covers the whole item; no product or usability content left."
+        }
+      },
+      "specialist": null,
+      "level": "skip",
+      "route": "reviewer",
+      "step": 4
+    },
+    "assertTenantWall": {
+      "factors": {
+        "decided": {
+          "value": "yes",
+          "origin": "specialist",
+          "why": "Specialist decided the check list, create-schema and foreign-table handling, unchecked areas and dropping the schemas option; item matches."
+        },
+        "uncertainty": {
+          "value": "low",
+          "why": "Specialist checked it against the security conditions and requirements and stated the blind spots."
+        },
+        "impact": {
+          "value": "high",
+          "why": "A missed gap lets a service start with an open wall; runs in every service."
+        },
+        "leverage": {
+          "value": "low",
+          "why": "Security specialist decides alone and covers the whole item; no product or usability content left."
+        }
+      },
+      "specialist": null,
+      "level": "skip",
+      "route": "reviewer",
+      "step": 1
+    },
+    "TenantWallError": {
+      "factors": {
+        "decided": {
+          "value": "partly",
+          "origin": "specialist",
+          "why": "Specialist decided adding login and naming it in the first line; the constructor, message layout and gap ordering are the writer's addition, not decided."
+        },
+        "uncertainty": {
+          "value": "low",
+          "why": "Constructor from login and gaps with a fixed message layout and a stated sort is fully specified and conventional."
+        },
+        "impact": {
+          "value": "medium",
+          "why": "Message layout, gap order and the login field are what callers print and match on; changing them later touches the runner."
+        },
+        "leverage": {
+          "value": "medium",
+          "why": "A readable startup refusal is a usability point, but the format is conventional and low risk."
+        }
+      },
+      "specialist": null,
+      "level": "skip",
+      "route": "reviewer",
+      "step": 4
+    }
+  }
+}

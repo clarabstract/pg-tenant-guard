@@ -1,0 +1,47 @@
+format: https://github.com/clarabstract/solution-planner/blob/v0.3/references/solution-spec-format.md
+solution: framework-runtime
+
+components:
+  pg-tenant-guard:
+    kind: library
+    action: build
+    purpose: >
+      Confines each Postgres transaction to one tenant
+    owns:
+      - transaction-local tenant, user and role settings
+      - opening each transaction, read-only when asked
+      - refusing work that ends its transaction or resets its tenant
+      - refusing work that leaves a temporary table or cursor behind
+      - the check that every tenant table is walled off by tenant
+      - the check that the service's login can't see past the wall or
+        make a table, a temporary one included
+    does-not:
+      - write tables or policies
+      - decide which tenant a request is for
+      - authenticate anyone
+      - run operation handlers
+    requirements:
+      - requirements.tenancy.one-tenant-per-operation
+      - requirements.tenancy.unguarded-table-refused
+      - requirements.tenancy.privileged-login-refused
+      - requirements.tenancy.caller-in-transaction
+      - requirements.transactions.reads-cannot-write
+    why-separate: >
+      A different trust boundary: the tenant wall is the part whose
+      failure leaks data, so it is reviewed and tested on its own. Its
+      interface names no framework or domain nouns.
+
+connections:
+  runner-scopes-transactions:
+    from: components.graphql-command-runner
+    to: components.pg-tenant-guard
+    uses:
+      - open a transaction for one tenant, user and role
+      - ask for a read-only one
+      - check the tenant tables and the login at startup
+    contract-owner: components.pg-tenant-guard
+  guard-uses-postgres:
+    from: components.pg-tenant-guard
+    to: components.postgres
+    uses: [transactions, row-level security, the catalog]
+    contract-owner: components.postgres

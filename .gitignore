@@ -2,3 +2,12 @@ node_modules/
 dist/
 .data/
 .tmp/
+
+# Review working files. The review records are committed.
+review/*
+!review/provenance.yaml
+!review/attention.json
+findings/
+
+# Working copies used while writing the contract, not part of it.
+spec/conventions/

@@ -1,0 +1,75 @@
+# Where each item of the spec came from. See spec-component's
+# SKILL.md, "Provenance record".
+SETTINGS:
+  origin: specialist
+  specialist: security
+  decision: >-
+    keep app.tenant_id, app.user_id, app.roles (comma-joined); say
+    outside a tenant transaction each is undefined or '' so the
+    policy's uuid cast fails, not that none holds a value
+  why: a pooled backend keeps the settings defined but empty, so the looser claim was untrue
+  checked:
+    - spec/api.draft.d.ts:5-28
+    - spec/conventions/security-conditions.md
+    - src/wall-gaps.ts:221-223
+  date: 2026-12-12
+tenantTransaction:
+  origin: specialist
+  specialist: security
+  decision: >-
+    keep the writer's R4 design (local app.* and search_path =
+    schemas then pg_temp, schemas validation, four closing checks)
+    and also reset the Postgres role to none in the first
+    statement; quote schemas as identifiers; say read-only ends
+    with the work's own COMMIT
+  why: R4 lists role and a leftover SET ROLE changes which grants and finer policies apply; one more set_config in a statement that already runs
+  checked:
+    - spec/conventions/security-conditions.md
+    - spec/api.draft.d.ts:75-135
+    - src/tenant-transaction.ts:51-53
+    - framework-runtime:requirements.tenancy.caller-in-transaction
+    - framework-runtime:requirements.transactions.reads-cannot-write
+  date: 2026-12-12
+InvalidTenantScopeError:
+  origin: own
+TenantTransactionError:
+  origin: specialist
+  specialist: security
+  decision: >-
+    keep the four reasons and transaction_ended as not undone; when
+    several apply, the first listed wins
+  why: after a COMMIT scope_changed also matches and would wrongly say the writes were rolled back
+  checked:
+    - spec/api.draft.d.ts:57-76
+    - src/tenant-transaction.ts:137
+    - solution-spec.no-gos.hostile-handler-sql
+  date: 2026-12-12
+assertTenantWall:
+  origin: specialist
+  specialist: security
+  decision: >-
+    keep the R1 and R3 design and the carried-over check list as
+    right-sized; add login_can_create_schema (CREATE on the
+    database) and count foreign tables as tenant tables; leave
+    function bodies, SECURITY DEFINER functions and rules unchecked
+    and say why; drop the schemas option so every non-system schema
+    is always checked
+  why: the component owns "can't make a table"; a foreign child of a tenant table or a skipped schema otherwise drops out silently; startup-only cost
+  checked:
+    - spec/conventions/security-conditions.md
+    - solution-spec.constraints.tenant-wall
+    - framework-runtime:requirements.tenancy.unguarded-table-refused
+    - framework-runtime:requirements.tenancy.privileged-login-refused
+    - src/wall-gaps.ts:81-82
+  date: 2026-12-12
+TenantWallError:
+  origin: specialist
+  specialist: security
+  decision: >-
+    add login (the session_user checked) and name it in the
+    message's first line; gaps' object and detail unchanged
+  why: privileged-login-refused asks the refusal to say which login, and some login gaps name only another role or the table
+  checked:
+    - framework-runtime:requirements.tenancy.privileged-login-refused
+    - review/findings.yaml refusal-may-not-name-login
+  date: 2026-12-12
