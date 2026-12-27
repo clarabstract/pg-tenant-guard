@@ -49,20 +49,33 @@ assertTenantWall:
   origin: specialist
   specialist: security
   decision: >-
-    keep the R1 and R3 design and the carried-over check list as
-    right-sized; add login_can_create_schema (CREATE on the
-    database) and count foreign tables as tenant tables; leave
-    function bodies, SECURITY DEFINER functions and rules unchecked
-    and say why; drop the schemas option so every non-system schema
-    is always checked
-  why: the component owns "can't make a table"; a foreign child of a tenant table or a skipped schema otherwise drops out silently; startup-only cost
+    keep the 2026-12-12 check list; a shared table has fixed policies
+    by role, everyone only for insert, and no acting foreign keys; no
+    writes to an undeclared table
+  why: >-
+    a table dropping out of the check, an update or delete open to
+    everyone, or a cascade, which runs past the policies, would each
+    let one tenant's caller change what isn't theirs; widening later
+    breaks nobody. In full, 2026-12-12: login_can_create_schema
+    added, foreign tables count as tenant tables, function bodies,
+    SECURITY DEFINER functions and rules left unchecked, every
+    non-system schema always checked. 2026-12-26: roles are those in
+    app.roles, in one policy text to PUBLIC; an empty list means no
+    policy for that command; ordinary tables only; NO ACTION on
+    delete and on update, from any table; the view, TRUNCATE and
+    ownership checks cover shared tables; column rights and
+    definer-rights views count as writing to an undeclared one
   checked:
+    - spec/api.d.ts
     - spec/conventions/security-conditions.md
+    - spec/conventions/tenancy-conditions.md
     - solution-spec.constraints.tenant-wall
     - framework-runtime:requirements.tenancy.unguarded-table-refused
     - framework-runtime:requirements.tenancy.privileged-login-refused
-    - src/wall-gaps.ts:81-82
-  date: 2026-12-12
+    - framework-runtime:requirements.tenancy.shared-by-every-tenant
+    - src/wall-gaps.ts
+    - src/tenant-transaction.ts
+  date: 2026-12-26
 TenantWallError:
   origin: specialist
   specialist: security
@@ -74,3 +87,15 @@ TenantWallError:
     - framework-runtime:requirements.tenancy.privileged-login-refused
     - review/findings.yaml refusal-may-not-name-login
   date: 2026-12-12
+InvalidSharedTableError:
+  origin: specialist
+  specialist: security
+  decision: >-
+    refuse a shared table that can't be checked as given before
+    anything is sent, a missing or misshapen insert, update or
+    delete included
+  why: the tables are likely built from specs at run time, where types don't help and a bare string would read as a list of characters
+  checked:
+    - spec/api.d.ts
+    - src/tenant-transaction.ts:69-72
+  date: 2026-12-26

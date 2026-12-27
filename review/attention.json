@@ -3,7 +3,7 @@
   "reviewer": "clara",
   "skill": "spec-component",
   "scope": "pg-tenant-guard",
-  "rated": "2026-12-11",
+  "rated": "2026-12-26",
   "items": {
     "SETTINGS": {
       "factors": {
@@ -110,19 +110,20 @@
         "decided": {
           "value": "yes",
           "origin": "specialist",
-          "why": "Specialist decided the check list, create-schema and foreign-table handling, unchecked areas and dropping the schemas option; item matches."
+          "date": "2026-12-26",
+          "why": "keep the 2026-12-12 check list; a shared table has fixed policies by role, everyone only for insert, and no acting foreign keys; no writes to an undeclared table"
         },
         "uncertainty": {
-          "value": "low",
-          "why": "Specialist checked it against the security conditions and requirements and stated the blind spots."
+          "value": "high",
+          "why": "The 'everyone' and empty-list forms have no source and may clash with what is already settled; requiring a role list is an unmentioned alternative."
         },
         "impact": {
           "value": "high",
-          "why": "A missed gap lets a service start with an open wall; runs in every service."
+          "why": "Decides which logins and tables may start in every service; a gap lets the wrong caller change rows that every tenant reads."
         },
         "leverage": {
           "value": "low",
-          "why": "Security specialist decides alone and covers the whole item; no product or usability content left."
+          "why": "Isolation and access mechanism: the security specialist decides alone and covers the whole item."
         }
       },
       "specialist": null,
@@ -135,7 +136,7 @@
         "decided": {
           "value": "partly",
           "origin": "specialist",
-          "why": "Specialist decided adding login and naming it in the first line; the constructor, message layout and gap ordering are the writer's addition, not decided."
+          "why": "Specialist decided the login field and first line; constructor, layout and ordering are the writer's. The change only adds a requirement tag."
         },
         "uncertainty": {
           "value": "low",
@@ -154,6 +155,32 @@
       "level": "skip",
       "route": "reviewer",
       "step": 4
+    },
+    "InvalidSharedTableError": {
+      "factors": {
+        "decided": {
+          "value": "yes",
+          "origin": "specialist",
+          "date": "2026-12-26",
+          "why": "refuse a shared table that can't be checked as given before anything is sent, a missing or misshapen insert, update or delete included"
+        },
+        "uncertainty": {
+          "value": "low",
+          "why": "Plain input validation before anything is sent, with each refused case listed."
+        },
+        "impact": {
+          "value": "low",
+          "why": "A refusal at startup that is loud and easy to change before callers exist."
+        },
+        "leverage": {
+          "value": "low",
+          "why": "No product or usability choice; role-list validation falls to the security specialist."
+        }
+      },
+      "specialist": null,
+      "level": "skip",
+      "route": "reviewer",
+      "step": 1
     }
   }
 }
