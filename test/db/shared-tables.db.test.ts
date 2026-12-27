@@ -308,7 +308,9 @@ ${login('in_writer')} NOINHERIT IN ROLE ${role('writer')};
 ${login('column')};
 ${login('viewer')};
 ${login('emptier')};
-${login('table_owner')};`);
+${login('table_owner')};
+${login('writes_all')} IN ROLE pg_write_all_data;
+${login('above_writes_all')} NOINHERIT IN ROLE ${role('writes_all')};`);
     await db.migrate(`${NOTE_TABLE}${GENRE_TABLE}
 CREATE TABLE plain (code text PRIMARY KEY, label text);
 CREATE VIEW plain_view AS SELECT * FROM plain;
@@ -326,7 +328,7 @@ ALTER TABLE owned_shared OWNER TO ${role('table_owner')};`);
   });
   after(async () => {
     await db.drop();
-    await clusterSql(['table_owner', 'emptier', 'viewer', 'column', 'in_writer', 'writer'].map((n) => `DROP ROLE IF EXISTS ${role(n)};`).join('\n'));
+    await clusterSql(['above_writes_all', 'writes_all', 'table_owner', 'emptier', 'viewer', 'column', 'in_writer', 'writer'].map((n) => `DROP ROLE IF EXISTS ${role(n)};`).join('\n'));
   });
 
   it('refuses a shared table that is written to but not declared', async () => {
@@ -363,6 +365,12 @@ ALTER TABLE owned_shared OWNER TO ${role('table_owner')};`);
       ['login_can_write_undeclared_table', 'public.owned', `DELETE: ${owner}; INSERT: ${owner}; TRUNCATE: ${owner}; UPDATE: ${owner}`],
       ['login_owns_or_is_member_of_owner', 'public.owned_shared', owner],
     ]);
+  });
+
+  it('finds a login in pg_write_all_data, directly or through a role it does not inherit from', async () => {
+    for (const name of ['writes_all', 'above_writes_all']) {
+      assert.deepEqual(await loginGaps(role(name)), [['login_can_write_all_tables', 'pg_write_all_data', null]], name);
+    }
   });
 
   it('finds a right granted to PUBLIC', async () => {

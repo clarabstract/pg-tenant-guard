@@ -11,6 +11,7 @@ export type WallCheck =
   | 'login_can_truncate_tenant_table'
   | 'login_can_truncate_shared_table'
   | 'login_can_write_undeclared_table'
+  | 'login_can_write_all_tables'
   | 'login_can_create_temporary_tables'
   | 'login_can_create_schema'
   | 'login_can_create_in_schema'
@@ -61,6 +62,8 @@ const CHECK_TEXT: Record<WallCheck, string> = {
     'the login, or a role it is a member of, may TRUNCATE this shared table, which empties it whatever its policies say',
   login_can_write_undeclared_table:
     'the login, or a role it is a member of, may write to this, which has no tenant and is not declared as a shared table',
+  login_can_write_all_tables:
+    'the login is a member of this built-in role, which may insert, update and delete in every table without a grant on any',
   login_can_create_temporary_tables:
     'the login, or a role it is a member of, may create temporary tables in this database, which have no policy and stay on a pooled connection',
   login_can_create_schema:
@@ -101,6 +104,7 @@ const LOGIN_CHECKS: ReadonlySet<WallCheck> = new Set<WallCheck>([
   'login_can_truncate_tenant_table',
   'login_can_truncate_shared_table',
   'login_can_write_undeclared_table',
+  'login_can_write_all_tables',
   'login_can_create_temporary_tables',
   'login_can_create_schema',
   'login_can_create_in_schema',
@@ -407,6 +411,8 @@ problem (check_name, object, detail) as (
     group by held.oid, held.privilege
   ) g
   group by g.oid
+  union all
+  select 'login_can_write_all_tables', rolname, null from login_role where rolname = 'pg_write_all_data'
   union all
   select 'shared_table_missing', name, null from declared where oid is null
   union all

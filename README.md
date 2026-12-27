@@ -209,6 +209,8 @@ rights. A role holds a privilege when it was granted to the role or to
 - `login_can_write_undeclared_table`: `INSERT`, `UPDATE`, `DELETE` or
   `TRUNCATE` on a table that is neither a tenant table nor declared shared, or
   on a column of one, or on a view without `security_invoker`;
+- `login_can_write_all_tables`: one of its roles is `pg_write_all_data`, which
+  may write to every table without a grant on any;
 - `login_can_create_temporary_tables`: `TEMPORARY` on the database. `PUBLIC`
   has it by default, so it must be revoked:
   `revoke temporary on database <name> from public`;
@@ -267,9 +269,6 @@ defaults on roles, which Neon's admin role may not do.
   `SET search_path` doesn't reach the next tenant transaction, which sets
   its own. Handlers are trusted not to. (A prepared statement carries no
   rows: policies run with the next transaction's settings.)
-- **A login that is a member of `pg_write_all_data`.** The wall check looks at
-  grants and ownership, so it doesn't report that such a login can write to
-  undeclared tables. Row-level security still holds tenant and shared tables.
 - **Data copied out of the wall** by a migration or a privileged job into
   a table without `tenant_id`, a file or another database.
 - **Function bodies, `SECURITY DEFINER` functions and rules.** They get
