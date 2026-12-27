@@ -128,6 +128,9 @@ export type TenantTransactionFailure =
  * error. To recover from a failed query and go on, use
  * `tx.savepoint()`.
  *
+ * A `tx.rollback()` called after `work` has resolved is refused with
+ * the code `UNSAFE_TRANSACTION` and changes nothing.
+ *
  * `tx.prepare()` throws: a tenant transaction can't be prepared
  * for a two-phase commit.
  *

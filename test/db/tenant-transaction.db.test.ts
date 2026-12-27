@@ -365,6 +365,34 @@ describe('tenantTransaction: what the third review found', () => {
     assert.equal(again[0]?.n, 0, 'the connection is still usable');
   });
 
+  it('refuses a tx.rollback() that comes after the work has resolved, whenever it comes, and keeps what was written', async () => {
+    const one = db.connect(ROLES.service, { max: 1 });
+    await superuser`truncate note, note_tag`;
+    const codes: unknown[] = [];
+    let refused = 0;
+    for (let turns = 0; turns < 60; turns++) {
+      let called: Promise<void> | undefined;
+      let finished = false;
+      const outcome = await reason(tenantTransaction(one, A, async (tx) => {
+        await tx`insert into note (body) values (${`late ${turns}`})`;
+        // Called a growing number of event-loop turns after the work resolves: during the closing check, the commit, and after.
+        called = (async () => {
+          for (let i = 0; i <= turns; i++) await new Promise((resolve) => setImmediate(resolve));
+          if (!finished) refused++;
+          await (tx as unknown as { rollback(): Promise<void> }).rollback();
+        })().catch((error) => void codes.push(error.code));
+      }));
+      finished = true;
+      await called;
+      assert.equal(outcome, 'resolved');
+    }
+    assert.ok(refused > 0, 'some came before the transaction had ended');
+    assert.deepEqual(codes, Array(60).fill('UNSAFE_TRANSACTION'));
+    const [found] = await superuser`select count(*)::int n from note where body like 'late %'`;
+    assert.equal(found?.n, 60);
+    await superuser`truncate note, note_tag`;
+  });
+
   it('refuses work that asks the client to prepare the transaction instead of committing it', async () => {
     const one = db.connect(ROLES.service, { max: 1 });
     await assert.rejects(

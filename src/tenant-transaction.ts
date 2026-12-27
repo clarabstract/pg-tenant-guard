@@ -176,11 +176,12 @@ export async function tenantTransaction<T>(sql: Sql, scope: TenantScope, work: (
     const result = await sql.begin(scope.readOnly ? 'read only' : 'read write', async (tx) => {
       try {
         const [opened] = await tx.unsafe<{ xact_start: string }[]>(OPENING_SQL, [searchPath, tenantId, userId, roles], PREPARED);
-        const ended = guardClientEnd(tx);
+        const client = guardClientEnd(tx);
         // postgres.js queries run only when awaited; an array of them is run as sql.begin would.
         const out: unknown = work(tx);
         const value = (Array.isArray(out) ? await Promise.all(out) : await out) as T;
-        if (ended()) throw new TenantTransactionError('transaction_ended');
+        if (client.ended()) throw new TenantTransactionError('transaction_ended');
+        client.refuseRollback();
         const [closing] = await tx.unsafe<ClosingState[]>(CLOSING_SQL, [], PREPARED);
         const reason = failure(closing, { tenantId, userId, roles, xactStart: opened?.xact_start });
         if (reason) throw new TenantTransactionError(reason);
@@ -199,16 +200,26 @@ export async function tenantTransaction<T>(sql: Sql, scope: TenantScope, work: (
 /**
  * postgres.js gives a transaction two ways to end other than by SQL, which the
  * closing check can't see. `tx.rollback()` rolls back at once: it still does,
- * and the returned function then says so, for `transaction_ended`.
+ * and `ended` then says so, for `transaction_ended`. Once `refuseRollback` is
+ * called, it is refused instead: one the work forgot to wait for could
+ * otherwise come after the closing check, and postgres.js would resolve as if
+ * it had committed.
  * `tx.prepare()` makes postgres.js run `PREPARE TRANSACTION` in place of
  * `COMMIT`, so nothing would be committed: it is refused.
  */
-function guardClientEnd(tx: TransactionSql): () => boolean {
+function guardClientEnd(tx: TransactionSql): { ended: () => boolean; refuseRollback: () => void } {
   const client = tx as unknown as { rollback?: () => unknown; prepare?: (name: string) => void };
   let ended = false;
+  let refused = false;
   const rollback = client.rollback;
   if (typeof rollback === 'function') {
     client.rollback = () => {
+      if (refused) {
+        const refusal = Promise.reject(Object.assign(new Error('The work has resolved, so its transaction can no longer be rolled back'), { code: 'UNSAFE_TRANSACTION' }));
+        // Nobody may be waiting for it, and that must not end the process.
+        refusal.catch(() => {});
+        return refusal;
+      }
       ended = true;
       return rollback();
     };
@@ -216,5 +227,5 @@ function guardClientEnd(tx: TransactionSql): () => boolean {
   client.prepare = () => {
     throw new Error('A tenant transaction can not be prepared for a two-phase commit');
   };
-  return () => ended;
+  return { ended: () => ended, refuseRollback: () => void (refused = true) };
 }

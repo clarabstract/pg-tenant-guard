@@ -30,6 +30,7 @@ tenantTransaction:
     - framework-runtime:requirements.tenancy.caller-in-transaction
     - framework-runtime:requirements.transactions.reads-cannot-write
   date: 2026-12-12
+  added: a tx.rollback() called after the work has resolved is refused, so it can't report success with nothing written (Clara asked for the fix on 2026-12-26)
 InvalidTenantScopeError:
   origin: own
 TenantTransactionError:

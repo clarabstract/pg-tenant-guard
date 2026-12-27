@@ -72,8 +72,9 @@ A temporary table or held cursor would outlive the transaction, so the next
 caller given the connection could read this tenant's rows from it.
 
 Work that calls postgres.js's own `tx.rollback()` is rolled back and refused
-with `transaction_ended` too. `tx.prepare()` throws: a tenant transaction
-can't be prepared for a two-phase commit.
+with `transaction_ended` too. One called after the work has resolved is refused
+with the code `UNSAFE_TRANSACTION` and changes nothing. `tx.prepare()` throws:
+a tenant transaction can't be prepared for a two-phase commit.
 
 When the work resolves although a query in it failed, the transaction is
 aborted: it is rolled back and the rejection is the `25P02` error Postgres
