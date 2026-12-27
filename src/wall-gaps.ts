@@ -1,4 +1,5 @@
 import type { Sql } from 'postgres';
+import { checkedSharedTables, policyDifference, type CatalogPolicy, type CheckedSharedTable, type TenantWallOptions } from './shared-tables.ts';
 
 /** Each way the tenant wall can be missing or switched off. */
 export type WallCheck =
@@ -8,6 +9,8 @@ export type WallCheck =
   | 'login_can_become_privileged_role'
   | 'login_owns_or_is_member_of_owner'
   | 'login_can_truncate_tenant_table'
+  | 'login_can_truncate_shared_table'
+  | 'login_can_write_undeclared_table'
   | 'login_can_create_temporary_tables'
   | 'login_can_create_schema'
   | 'login_can_create_in_schema'
@@ -24,6 +27,11 @@ export type WallCheck =
   | 'foreign_key_without_tenant'
   | 'global_table_references_tenant_table'
   | 'global_table_inherited_by_tenant_table'
+  | 'shared_table_missing'
+  | 'shared_table_has_tenant'
+  | 'shared_table_not_ordinary'
+  | 'shared_table_policies_differ'
+  | 'foreign_key_acts_on_shared_change'
   | 'view_without_security_invoker'
   | 'materialized_view_over_tenant_table'
   | 'server_version_unsupported';
@@ -46,9 +54,13 @@ const CHECK_TEXT: Record<WallCheck, string> = {
   login_is_superuser: 'the login is a superuser, which skips row-level security',
   login_bypasses_rls: 'the login has BYPASSRLS',
   login_can_become_privileged_role: 'the login is a member of this role, which is a superuser or has BYPASSRLS',
-  login_owns_or_is_member_of_owner: 'the login owns this tenant table, or is a member of the role that does',
+  login_owns_or_is_member_of_owner: 'the login owns this table, or is a member of the role that does',
   login_can_truncate_tenant_table:
     'the login, or a role it is a member of, may TRUNCATE this tenant table, which empties it for every tenant',
+  login_can_truncate_shared_table:
+    'the login, or a role it is a member of, may TRUNCATE this shared table, which empties it whatever its policies say',
+  login_can_write_undeclared_table:
+    'the login, or a role it is a member of, may write to this, which has no tenant and is not declared as a shared table',
   login_can_create_temporary_tables:
     'the login, or a role it is a member of, may create temporary tables in this database, which have no policy and stay on a pooled connection',
   login_can_create_schema:
@@ -69,7 +81,13 @@ const CHECK_TEXT: Record<WallCheck, string> = {
   global_table_references_tenant_table: 'a table that is not a tenant table has a foreign key to a tenant table',
   global_table_inherited_by_tenant_table:
     "a table with no tenant_id is an inheritance ancestor of a tenant table, so reading it returns every tenant's rows",
-  view_without_security_invoker: "a view over a tenant table runs with its owner's rights (no security_invoker)",
+  shared_table_missing: 'there is no such table, in a schema the check covers, to be the shared table declared under this name',
+  shared_table_has_tenant: 'a table declared as shared is a tenant table',
+  shared_table_not_ordinary: 'a policy on this shared table does not hold for all its rows, because it is not an ordinary table standing alone',
+  shared_table_policies_differ: 'the policies on this shared table are not exactly those its declaration asks for',
+  foreign_key_acts_on_shared_change:
+    'a foreign key to a shared table has an action on delete or on update other than NO ACTION, which Postgres runs past every policy',
+  view_without_security_invoker: "a view over a tenant table or a shared table runs with its owner's rights (no security_invoker)",
   materialized_view_over_tenant_table: 'a materialized view built over a tenant table keeps tenant rows outside row-level security',
   server_version_unsupported: 'the guard needs PostgreSQL 15 or later, and this server is older; nothing else was checked',
 };
@@ -81,6 +99,8 @@ const LOGIN_CHECKS: ReadonlySet<WallCheck> = new Set<WallCheck>([
   'login_can_become_privileged_role',
   'login_owns_or_is_member_of_owner',
   'login_can_truncate_tenant_table',
+  'login_can_truncate_shared_table',
+  'login_can_write_undeclared_table',
   'login_can_create_temporary_tables',
   'login_can_create_schema',
   'login_can_create_in_schema',
@@ -94,11 +114,14 @@ const MIN_SERVER_VERSION_NUM = 150000;
 /** The policy text Postgres prints for the one accepted wall, via `pg_get_expr`, when only `pg_catalog` is on the `search_path`. */
 const WALL_EXPRESSION = "(tenant_id = (current_setting('app.tenant_id'::text))::uuid)";
 
-// The check's first statement. Catalog tables and functions below are named
+// The check's first statement, with two settings that change how pg_get_expr and
+// quote_ident print, which the policy comparisons rely on. Catalog tables and functions below are named
 // with their schema; this covers what can't be (operators, casts, and the text
 // pg_get_expr prints), so nothing an earlier client left on the connection, and
 // no temporary object, changes what a name means.
-const PIN_SEARCH_PATH_SQL = `select pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true)`;
+const PIN_SEARCH_PATH_SQL = `select pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true),
+  pg_catalog.set_config('standard_conforming_strings', 'on', true),
+  pg_catalog.set_config('quote_all_identifiers', 'off', true)`;
 
 const SERVER_SQL = `
   select pg_catalog.current_setting('server_version_num')::int as num,
@@ -131,6 +154,31 @@ function holders(acl: string, aclKind: string, owner: string, privilege: string)
   ) h`;
 }
 
+/** Whether the check covers the schema named `nspname`: any but the system, TOAST and temporary ones. */
+function coveredSchema(nspname: string): string {
+  return `(${nspname} not in ('pg_catalog', 'information_schema') and pg_catalog.left(${nspname}, 8) not in ('pg_toast', 'pg_temp_'))`;
+}
+
+/** Whether the view whose `reloptions` these are runs with its caller's rights. */
+function securityInvoker(reloptions: string): string {
+  return `coalesce((select pg_catalog.lower(option_value) in ('true', 'on', 'yes', '1', 't', 'y')
+                  from pg_catalog.pg_options_to_table(${reloptions}) where option_name = 'security_invoker'), false)`;
+}
+
+/** Text no Postgres name can hold, and which can't be sent as JSON: a NUL, or half a surrogate pair. */
+const IMPOSSIBLE_IN_NAME = /[\0\p{Surrogate}]/gu;
+
+/** A declared table as the query takes it. An impossible name is sent in a form that can be shown, marked so that it matches nothing. */
+function declaredRow({ schema, name }: CheckedSharedTable, place: number) {
+  const [nsp, rel] = [schema, name].map((part) => part.replace(IMPOSSIBLE_IN_NAME, '\ufffd'));
+  return { place, nsp, rel, possible: nsp === schema && rel === name };
+}
+
+/** The query's row for each shared table's policies, which `policyDifference` turns into a gap or nothing. */
+const SHARED_POLICIES = 'shared_table_policies';
+
+// $1 is the declared shared tables as JSON, each as `declaredRow` makes it.
+//
 // A tenant table is any ordinary, partitioned or foreign table with a
 // tenant_id column outside the system, TOAST and temporary schemas, and every
 // partition or inheritance child of one, whatever its schema.
@@ -141,8 +189,7 @@ has_tenant (oid) as (
   from pg_catalog.pg_class c
   join pg_catalog.pg_namespace n on n.oid = c.relnamespace
   where c.relkind in ('r', 'p', 'f')
-    and n.nspname not in ('pg_catalog', 'information_schema')
-    and pg_catalog.left(n.nspname, 8) not in ('pg_toast', 'pg_temp_')
+    and ${coveredSchema('n.nspname')}
     and exists (select 1 from pg_catalog.pg_attribute a where a.attrelid = c.oid and a.attname = 'tenant_id' and not a.attisdropped)
   union
   select i.inhrelid from pg_catalog.pg_inherits i join has_tenant h on i.inhparent = h.oid
@@ -152,6 +199,33 @@ tenant_table as (
          (select a.atttypid from pg_catalog.pg_attribute a where a.attrelid = c.oid and a.attname = 'tenant_id' and not a.attisdropped) as tenant_type
   from pg_catalog.pg_class c
   where c.oid in (select oid from has_tenant) and c.relkind in ('r', 'p', 'f')
+),
+declared as (
+  select d.place, pg_catalog.quote_ident(d.nsp) || '.' || pg_catalog.quote_ident(d.rel) as name,
+         (select c.oid from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+          where d.possible and n.nspname::text = d.nsp and c.relname::text = d.rel and c.relkind in ('r', 'p', 'f') and ${coveredSchema('n.nspname')}) as oid
+  from pg_catalog.json_to_recordset($1::text::json) as d(place int, nsp text, rel text, possible boolean)
+),
+shared_table as (
+  select d.place, d.name, c.oid, c.relkind, c.relispartition, c.relrowsecurity, c.relforcerowsecurity, c.relowner, c.relacl
+  from declared d join pg_catalog.pg_class c on c.oid = d.oid
+  where d.oid not in (select oid from tenant_table)
+),
+-- Every table whose rows a policy holds.
+walled_table as (
+  select oid, name, relrowsecurity, relforcerowsecurity, relowner from tenant_table
+  union all
+  select oid, name, relrowsecurity, relforcerowsecurity, relowner from shared_table
+),
+-- What the login may read but not write to: tables neither tenant nor shared, and
+-- views that write with their owner's rights.
+unwritable as (
+  select c.oid, c.relowner, c.relacl
+  from pg_catalog.pg_class c
+  join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+  where ${coveredSchema('n.nspname')}
+    and (c.relkind in ('r', 'p', 'f') and c.oid not in (select oid from walled_table)
+         or c.relkind = 'v' and not ${securityInvoker('c.reloptions')})
 ),
 wall as (
   select p.polrelid, pg_catalog.pg_get_expr(p.polqual, p.polrelid) as using_expr, pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid) as check_expr
@@ -196,6 +270,12 @@ over_tenant (view_oid) as (
   union
   select vd.view_oid from view_dep vd join over_tenant o on vd.base_oid = o.view_oid
 ),
+-- The same for a tenant table or a shared one.
+over_walled (view_oid) as (
+  select view_oid from view_dep where base_oid in (select oid from walled_table)
+  union
+  select vd.view_oid from view_dep vd join over_walled o on vd.base_oid = o.view_oid
+),
 ancestor (oid, tenant_oid) as (
   select i.inhparent, i.inhrelid from pg_catalog.pg_inherits i where i.inhrelid in (select oid from tenant_table)
   union
@@ -219,10 +299,13 @@ login_role as (
          and exists (select 1 from pg_catalog.pg_database d
                      where d.datname = pg_catalog.current_database() and d.datdba in (select oid from member_of)))
 ),
+fk_action (code, action) as (
+  values ('r', 'restrict'), ('c', 'cascade'), ('n', 'set null'), ('d', 'set default')
+),
 problem (check_name, object, detail) as (
-  select 'rls_not_enabled', name, null from tenant_table where not relrowsecurity
+  select 'rls_not_enabled', name, null from walled_table where not relrowsecurity
   union all
-  select 'rls_not_forced', name, null from tenant_table where not relforcerowsecurity
+  select 'rls_not_forced', name, null from walled_table where not relforcerowsecurity
   union all
   select 'no_restrictive_tenant_wall', t.name,
          coalesce((select pg_catalog.string_agg(pg_catalog.format('%s (%s, %s): using %s, with check %s', p.polname,
@@ -273,9 +356,7 @@ problem (check_name, object, detail) as (
   union all
   select 'view_without_security_invoker', ${qualifiedName('v.oid')}, null
   from pg_catalog.pg_class v
-  where v.oid in (select view_oid from over_tenant) and v.relkind = 'v'
-    and coalesce((select pg_catalog.lower(option_value) in ('true', 'on', 'yes', '1', 't', 'y')
-                  from pg_catalog.pg_options_to_table(v.reloptions) where option_name = 'security_invoker'), false) = false
+  where v.oid in (select view_oid from over_walled) and v.relkind = 'v' and not ${securityInvoker('v.reloptions')}
   union all
   select 'materialized_view_over_tenant_table', ${qualifiedName('v.oid')}, null
   from pg_catalog.pg_class v where v.oid in (select view_oid from over_tenant) and v.relkind = 'm'
@@ -291,12 +372,81 @@ problem (check_name, object, detail) as (
   where (lr.rolsuper or lr.rolbypassrls) and lr.oid not in (select oid from login)
   union all
   select 'login_owns_or_is_member_of_owner', t.name, lr.rolname
-  from tenant_table t join login_role lr on lr.oid = t.relowner
+  from walled_table t join login_role lr on lr.oid = t.relowner
   union all
   -- Row-level security does not apply to TRUNCATE.
   select 'login_can_truncate_tenant_table', t.name, h.roles
   from tenant_table t cross join ${holders('t.relacl', 'r', 't.relowner', 'TRUNCATE')}
   where h.roles is not null
+  union all
+  select 'login_can_truncate_shared_table', t.name, h.roles
+  from shared_table t cross join ${holders('t.relacl', 'r', 't.relowner', 'TRUNCATE')}
+  where h.roles is not null
+  union all
+  select 'login_can_write_undeclared_table', ${qualifiedName('g.oid')},
+         pg_catalog.string_agg(g.privilege || ': ' || g.roles, '; ' order by g.privilege)
+  from (
+    select held.oid, held.privilege, pg_catalog.string_agg(distinct held.who, ',' order by held.who) as roles
+    from (
+      select u.oid, w.privilege, lr.rolname::text as who
+      from unwritable u join login_role lr on lr.oid = u.relowner
+      cross join pg_catalog.unnest(array['INSERT', 'UPDATE', 'DELETE', 'TRUNCATE']) w(privilege)
+      union all
+      select u.oid, a.privilege_type, case when a.grantee = 0 then 'PUBLIC' else lr.rolname::text end
+      from unwritable u
+      cross join lateral (
+        select x.grantee, x.privilege_type from pg_catalog.aclexplode(u.relacl) x
+        union all
+        select x.grantee, x.privilege_type
+        from pg_catalog.pg_attribute c cross join lateral pg_catalog.aclexplode(c.attacl) x
+        where c.attrelid = u.oid and not c.attisdropped
+      ) a
+      left join login_role lr on lr.oid = a.grantee
+      where a.privilege_type in ('INSERT', 'UPDATE', 'DELETE', 'TRUNCATE') and (a.grantee = 0 or lr.oid is not null)
+    ) held
+    group by held.oid, held.privilege
+  ) g
+  group by g.oid
+  union all
+  select 'shared_table_missing', name, null from declared where oid is null
+  union all
+  select 'shared_table_has_tenant', name, null from declared where oid in (select oid from tenant_table)
+  union all
+  select 'shared_table_not_ordinary', t.name, k.kinds
+  from shared_table t
+  cross join lateral (
+    select pg_catalog.string_agg(kind, ', ' order by place) as kinds
+    from (values
+      (1, 'partitioned', t.relkind = 'p'),
+      (2, 'a partition', t.relispartition),
+      (3, 'a foreign table', t.relkind = 'f'),
+      (4, 'an inheritance parent', t.relkind <> 'p' and exists (select 1 from pg_catalog.pg_inherits i where i.inhparent = t.oid)),
+      (5, 'an inheritance child', not t.relispartition and exists (select 1 from pg_catalog.pg_inherits i where i.inhrelid = t.oid))
+    ) v(place, kind, holds)
+    where holds
+  ) k
+  where k.kinds is not null
+  union all
+  select 'foreign_key_acts_on_shared_change', ${qualifiedName('con.conrelid')} || '.' || con.conname,
+         pg_catalog.concat_ws(', ', 'on delete ' || d.action, 'on update ' || u.action)
+  from pg_catalog.pg_constraint con
+  left join fk_action d on d.code = con.confdeltype
+  left join fk_action u on u.code = con.confupdtype
+  where con.contype = 'f' and con.confrelid in (select oid from shared_table) and (con.confdeltype <> 'a' or con.confupdtype <> 'a')
+  union all
+  select '${SHARED_POLICIES}', t.name,
+         pg_catalog.json_build_object('place', t.place, 'policies', coalesce(
+           (select pg_catalog.json_agg(pg_catalog.json_build_object(
+                     'name', p.polname,
+                     'permissive', p.polpermissive,
+                     'command', case p.polcmd when '*' then 'all' when 'r' then 'select' when 'a' then 'insert' when 'w' then 'update' when 'd' then 'delete' end,
+                     'everyone', p.polroles = '{0}',
+                     'to', array(select case when pr.oid = 0 then 'PUBLIC' else pg_catalog.pg_get_userbyid(pr.oid)::text end
+                                 from pg_catalog.unnest(p.polroles) pr(oid) order by 1),
+                     'using', pg_catalog.pg_get_expr(p.polqual, p.polrelid),
+                     'check', pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid)) order by p.polname)
+            from pg_catalog.pg_policy p where p.polrelid = t.oid), '[]'::json))::text
+  from shared_table t
   union all
   select 'login_can_create_temporary_tables', d.datname, h.roles
   from pg_catalog.pg_database d cross join ${holders('d.datacl', 'd', 'd.datdba', 'TEMPORARY')}
@@ -352,15 +502,18 @@ export class TenantWallError extends Error {
 }
 
 /**
- * Checks, from the catalog, that every tenant table is walled off by tenant
- * and that the login can't see past the wall or make a table, a temporary one
- * included. Resolves when there is no gap; rejects with `TenantWallError`
- * naming every gap found.
+ * Checks, from the catalog, that every tenant table is walled off by tenant,
+ * that each table in `options.sharedTables` can be written only by the roles
+ * given for it, that the login can write to no other table, and that it can't
+ * see past the wall or make a table, a temporary one included. Resolves when
+ * there is no gap; rejects with `TenantWallError` naming every gap found.
  *
  * It runs every check in one read-only transaction on one connection of
  * `sql`, as that connection's `session_user`.
  */
-export async function assertTenantWall(sql: Sql): Promise<void> {
+export async function assertTenantWall(sql: Sql, options: TenantWallOptions = {}): Promise<void> {
+  const shared = checkedSharedTables(options?.sharedTables);
+  const declared = JSON.stringify(shared.map(declaredRow));
   const found = (await sql.begin('read only', async (tx): Promise<Found> => {
     await tx.unsafe(PIN_SEARCH_PATH_SQL);
     const [server] = await tx.unsafe<{ num: number; version: string; login: string }[]>(SERVER_SQL);
@@ -369,11 +522,17 @@ export async function assertTenantWall(sql: Sql): Promise<void> {
     if (server.num < MIN_SERVER_VERSION_NUM) {
       return { login: server.login, rows: [{ check_name: 'server_version_unsupported', object: server.version, detail: null }] };
     }
-    const rows = await tx.unsafe<Found['rows']>(WALL_GAPS_SQL);
+    const rows = await tx.unsafe<Found['rows']>(WALL_GAPS_SQL, [declared]);
     return { login: server.login, rows: [...rows] };
   })) as Found;
-  if (found.rows.length === 0) return;
-  const gaps = found.rows
+  const rows = found.rows.flatMap((row) => {
+    if (row.check_name !== SHARED_POLICIES) return [row];
+    const { place, policies } = JSON.parse(row.detail!) as { place: number; policies: CatalogPolicy[] };
+    const detail = policyDifference(shared[place]!, policies);
+    return detail === null ? [] : [{ check_name: 'shared_table_policies_differ', object: row.object, detail }];
+  });
+  if (rows.length === 0) return;
+  const gaps = rows
     .map((row): WallGap => {
       const check = row.check_name as WallCheck;
       const detail = row.detail ?? null;

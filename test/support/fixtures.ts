@@ -46,6 +46,19 @@ CREATE VIEW note_view WITH (security_invoker = true) AS SELECT id, body FROM not
 GRANT SELECT ON note_view TO ${ROLES.service};
 `;
 
+/** The policies a shared table needs, with the roles that may insert, update and delete. */
+export function sharedPolicies(table: string, may: { insert: string; update?: string; delete?: string }): string {
+  const allowed = (roles: string) => (roles === 'everyone' ? 'true' : `string_to_array(current_setting('app.roles'), ',') && array[${roles}]`);
+  return `
+ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY;
+ALTER TABLE ${table} FORCE ROW LEVEL SECURITY;
+CREATE POLICY anyone_reads ON ${table} FOR SELECT USING (true);
+CREATE POLICY may_insert ON ${table} FOR INSERT WITH CHECK (${allowed(may.insert)});
+${may.update ? `CREATE POLICY may_update ON ${table} FOR UPDATE USING (${allowed(may.update)});` : ''}
+${may.delete ? `CREATE POLICY may_delete ON ${table} FOR DELETE USING (${allowed(may.delete)});` : ''}
+GRANT SELECT, INSERT, UPDATE, DELETE ON ${table} TO ${ROLES.service};`;
+}
+
 /**
  * A table with an access rule finer than the tenant, added without touching
  * any query: the permissive policy reads the user and roles the guard sets.

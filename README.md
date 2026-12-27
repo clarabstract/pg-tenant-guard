@@ -10,8 +10,9 @@
 
 Confines a Postgres transaction to one tenant, user and set of roles,
 read-only on request, and checks at startup that every tenant table is
-walled off by row-level security and that the login can't see past the wall
-or make a table. It takes a [postgres.js](https://github.com/porsager/postgres)
+walled off by row-level security, that a table every tenant shares can be
+written only by the roles declared for it, and that the login can't see past
+the wall, write to any other table or make one. It takes a [postgres.js](https://github.com/porsager/postgres)
 pool and names nothing above it.
 
 It guards against a service author's mistakes: a query that forgets the
@@ -90,7 +91,7 @@ opening statement, the closing check and `COMMIT`. Both guard queries are
 prepared. Temporary tables are counted only when the session has a
 temporary schema.
 
-## `assertTenantWall(sql)`
+## `assertTenantWall(sql, { sharedTables })`
 
 Run it as the service's own login, at startup, before serving anything. It
 resolves when it finds no gap and rejects with a `TenantWallError` otherwise:
@@ -127,8 +128,8 @@ one. Each must have:
 
 And:
 
-- no view over a tenant table without `security_invoker`, at any depth,
-  and no materialized view over a tenant table, at any depth;
+- no view over a tenant table or a shared table without
+  `security_invoker`, at any depth, and no materialized view over a tenant table, at any depth;
 - no table that isn't a tenant table with a foreign key to one;
 - no table without `tenant_id` that a tenant table inherits from: reading
   the parent returns the children's rows under the parent's rules.
@@ -142,6 +143,53 @@ create policy tenant_wall on item as restrictive for all to public
 
 beside the permissive policies that let rows through.
 
+### Shared tables
+
+A table with no `tenant_id` is read-only to the login unless it is declared:
+
+```ts
+await assertTenantWall(sql, {
+  sharedTables: [{ name: 'genre', insert: ['EDITOR', 'ADMIN'], update: ['EDITOR', 'ADMIN'], delete: [] }],
+});
+```
+
+`schema` defaults to `'public'`; names are exact and unquoted. `insert` may be
+`'everyone'` instead of a list. A declaration that isn't valid (an empty name
+or role, a role with a comma or listed twice, a table given twice, a missing
+list) is refused with `InvalidSharedTableError` before anything is sent.
+
+A shared table needs row-level security enabled and forced, and exactly these
+policies, under any names, permissive and to `PUBLIC`:
+
+```sql
+create policy anyone_reads on genre for select using (true);
+create policy may_insert on genre for insert
+  with check (string_to_array(current_setting('app.roles'), ',') && array['EDITOR', 'ADMIN']);
+create policy may_update on genre for update
+  using (string_to_array(current_setting('app.roles'), ',') && array['EDITOR', 'ADMIN']);
+-- no delete policy, because `delete` is empty
+```
+
+The roles can be in any order, `'everyone'` is `with check (true)`, and the
+update policy may repeat its `using` as its `with check`. The check compares
+the text Postgres prints for the policy, so another way to write the same
+condition is reported (`shared_table_policies_differ`).
+
+It must also be an ordinary table (not partitioned, a partition, foreign, or
+an inheritance parent or child: `shared_table_not_ordinary`), and every foreign key to it must be
+`NO ACTION` on delete and update, since Postgres runs the others past every
+policy (`foreign_key_acts_on_shared_change`). A declared table that doesn't
+exist (`shared_table_missing`) or has a `tenant_id` (`shared_table_has_tenant`)
+is a gap too.
+
+Without the role an insert fails with `42501`, but an `UPDATE` or `DELETE`
+changes no row and raises nothing, so check the roles before running the work.
+An `INSERT ... ON CONFLICT DO UPDATE` or a `MERGE` that meets a row the caller
+may not change fails with `42501`.
+The table's owner is held too: a migration that fills the table sets
+`app.roles` first, or, for a command whose list is empty, turns `FORCE` off
+and on again in the same transaction.
+
 ### The login
 
 The login is `session_user`. Its roles are itself and every role it is a
@@ -153,9 +201,14 @@ rights. A role holds a privilege when it was granted to the role or to
 - `login_is_superuser`, `login_bypasses_rls`, and
   `login_can_become_privileged_role` for another of its roles that is a
   superuser or has `BYPASSRLS`;
-- `login_owns_or_is_member_of_owner`: one of its roles owns a tenant table;
+- `login_owns_or_is_member_of_owner`: one of its roles owns a tenant table or a
+  shared table;
 - `login_can_truncate_tenant_table`: row-level security doesn't apply to
   `TRUNCATE`, so grant `SELECT, INSERT, UPDATE, DELETE`, not `ALL`;
+- `login_can_truncate_shared_table`: the same for a shared table;
+- `login_can_write_undeclared_table`: `INSERT`, `UPDATE`, `DELETE` or
+  `TRUNCATE` on a table that is neither a tenant table nor declared shared, or
+  on a column of one, or on a view without `security_invoker`;
 - `login_can_create_temporary_tables`: `TEMPORARY` on the database. `PUBLIC`
   has it by default, so it must be revoked:
   `revoke temporary on database <name> from public`;
@@ -180,7 +233,8 @@ The closing check runs inside the transaction, on the connection the pooler
 has pinned to it, so work that leaves a temporary table or held cursor behind
 is still refused and rolled back.
 
-`assertTenantWall` sends plain queries in one transaction, so it stays on
+`assertTenantWall` sends its queries, none of them a named prepared
+statement, in one transaction, so it stays on
 one server connection through a transaction-mode pooler too.
 
 Tested: on 3 December 2026 an earlier version's database tests were run with
@@ -213,6 +267,9 @@ defaults on roles, which Neon's admin role may not do.
   `SET search_path` doesn't reach the next tenant transaction, which sets
   its own. Handlers are trusted not to. (A prepared statement carries no
   rows: policies run with the next transaction's settings.)
+- **A login that is a member of `pg_write_all_data`.** The wall check looks at
+  grants and ownership, so it doesn't report that such a login can write to
+  undeclared tables. Row-level security still holds tenant and shared tables.
 - **Data copied out of the wall** by a migration or a privileged job into
   a table without `tenant_id`, a file or another database.
 - **Function bodies, `SECURITY DEFINER` functions and rules.** They get
