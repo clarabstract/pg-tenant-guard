@@ -187,6 +187,76 @@ export declare class TenantTransactionError extends Error {
 }
 
 /**
+ * One table every tenant reads, and who may write to it. Its rows
+ * belong to no tenant, so what holds them is not the tenant but
+ * the caller's roles, `app.roles`.
+ *
+ * `assertTenantWall` asks for exactly these policies on it, under
+ * any names, all permissive and to `PUBLIC`, and no other:
+ *
+ *     create policy <name> on <table> for select using (true);
+ *     create policy <name> on <table> for insert
+ *       with check (<may insert>);
+ *     create policy <name> on <table> for update
+ *       using (<may update>);
+ *     create policy <name> on <table> for delete
+ *       using (<may delete>);
+ *
+ * where each `<may ...>` follows from that field:
+ *
+ * - for a list of roles, with them in any order:
+ *   `string_to_array(current_setting('app.roles'), ',')
+ *   && array['EDITOR', 'ADMIN']`;
+ * - for `'everyone'`, which only `insert` takes: `true`;
+ * - for an empty list there is no policy for that command, so
+ *   nobody the policies hold can run it.
+ *
+ * The update policy may also have a `WITH CHECK`, if it's the same
+ * as its `USING`.
+ *
+ * With those in place, for a caller with none of the roles, an insert
+ * fails with Postgres's 42501, while an `UPDATE` or a `DELETE`
+ * changes no row and raises nothing, and so do `select ... for
+ * update` and `for share` when the update policy leaves the caller
+ * out: they find no row. `INSERT ... ON CONFLICT DO UPDATE` that
+ * meets an existing row, and a `MERGE` that matches one it would
+ * update or delete, fail with 42501 instead. So check the roles
+ * before running the work: this is what holds when that check, or a
+ * handler's SQL, is wrong. The table's owner is held too, unless it
+ * is a superuser or has `BYPASSRLS`, so a migration that fills the
+ * table sets `app.roles` in its transaction first. For a command
+ * whose list is empty that isn't enough: the migration runs `alter
+ * table ... no force row level security`, makes the change and forces
+ * it again, all in one transaction. Left unforced, the table stops
+ * the start as `rls_not_forced`.
+ */
+export interface SharedTable {
+  /** The table's schema, by its exact name. Default `'public'`. */
+  readonly schema?: string;
+  /** The table's exact name, unquoted. */
+  readonly name: string;
+  /**
+   * Who may add rows. `'everyone'` is any caller of any tenant,
+   * with roles or none: every tenant reads what any of them adds.
+   */
+  readonly insert: readonly string[] | 'everyone';
+  /** Who may change rows. */
+  readonly update: readonly string[];
+  /** Who may remove rows. */
+  readonly delete: readonly string[];
+}
+
+/** What `assertTenantWall` is told about the service's tables. */
+export interface TenantWallOptions {
+  /**
+   * Every table that all tenants read and the login may write to,
+   * each once. A role is a non-empty string with no comma, as in
+   * `TenantScope`, and is in a list once. Default none.
+   */
+  readonly sharedTables?: readonly SharedTable[];
+}
+
+/**
  * Each way the tenant wall can be missing or switched off. The
  * check's subjects:
  *
@@ -206,6 +276,14 @@ export declare class TenantTransactionError extends Error {
  *   and all roles (`PUBLIC`) whose `USING` is
  *   `tenant_id = current_setting('app.tenant_id')::uuid`, with no
  *   `WITH CHECK` or the same one.
+ * - A shared table is one `sharedTables` names that exists, in a
+ *   schema a tenant table can be in, and isn't a tenant table. One
+ *   that is a tenant table is reported as `shared_table_has_tenant`
+ *   and then checked as a tenant table. One in another schema is
+ *   reported as `shared_table_missing` and not checked further.
+ * - An undeclared table is an ordinary, partitioned or foreign
+ *   table, in the schemas a tenant table can be in, that is
+ *   neither. The login may read one but not write to it.
  *
  * Kind `login`:
  *
@@ -217,9 +295,18 @@ export declare class TenantTransactionError extends Error {
  *   than itself is a superuser or has `BYPASSRLS`. Object: that
  *   role.
  * - `login_owns_or_is_member_of_owner`: one of its roles owns a
- *   tenant table. Object: the table. Detail: the owner.
+ *   tenant table or a shared table. Object: the table. Detail: the
+ *   owner.
  * - `login_can_truncate_tenant_table`: one of its roles holds
  *   `TRUNCATE` on a tenant table. Object: the table. Detail: the
+ *   roles.
+ * - `login_can_truncate_shared_table`: the same for a shared table,
+ *   whose policies `TRUNCATE` skips too.
+ * - `login_can_write_undeclared_table`: one of its roles holds
+ *   `INSERT`, `UPDATE`, `DELETE` or `TRUNCATE` on an undeclared
+ *   table or on a column of one, or on a view in the same schemas
+ *   without `security_invoker`, which writes with its owner's
+ *   rights. Object: the table or view. Detail: the rights and the
  *   roles.
  * - `login_can_create_temporary_tables`: one of its roles holds
  *   `TEMPORARY` on the current database. Object: the database.
@@ -239,7 +326,8 @@ export declare class TenantTransactionError extends Error {
  *
  * Kind `table`:
  *
- * - `rls_not_enabled`, `rls_not_forced`: on a tenant table.
+ * - `rls_not_enabled`, `rls_not_forced`: on a tenant table or a
+ *   shared table.
  * - `tenant_id_not_uuid`: detail: its type.
  * - `no_restrictive_tenant_wall`: a tenant table lacks the tenant
  *   policy. Detail: the policies it has.
@@ -254,13 +342,35 @@ export declare class TenantTransactionError extends Error {
  *   a tenant table doesn't map `tenant_id` to `tenant_id`.
  *   Object: `<table>.<name>`.
  * - `global_table_references_tenant_table`: a table that is not a
- *   tenant table has a foreign key to one. Object:
- *   `<table>.<name>`.
+ *   tenant table, a shared table included, has a foreign key to
+ *   one. Object: `<table>.<name>`.
  * - `global_table_inherited_by_tenant_table`: a table with no
  *   `tenant_id` is an inheritance ancestor of a tenant table.
  *   Object: it. Detail: the tenant tables.
+ * - `shared_table_missing`: `sharedTables` names a table that
+ *   doesn't exist, something that isn't a table, or a table in a
+ *   schema a tenant table can't be in. Object: the name given, with
+ *   its schema or the default one.
+ * - `shared_table_has_tenant`: one it names is a tenant table.
+ *   Object: the table.
+ * - `shared_table_not_ordinary`: a shared table is partitioned, a
+ *   partition, foreign, or an inheritance parent or child, so a
+ *   policy on it doesn't hold for all its rows. Object: the table.
+ *   Detail: which.
+ * - `shared_table_policies_differ`: a shared table's policies aren't
+ *   exactly those `SharedTable` describes. Object: the table.
+ *   Detail: each one missing, and each one that shouldn't be there.
+ * - `foreign_key_acts_on_shared_change`: a foreign key to a shared
+ *   table, from any table, a shared one included, has an action on
+ *   delete or on update other than `NO ACTION`. Postgres runs a
+ *   cascade or a set past every policy, so it would change another
+ *   tenant's rows, or rows the caller's roles don't let them
+ *   change. `RESTRICT` changes nothing but is refused too, so there
+ *   is one form to check. Object: `<table>.<name>`. Detail: the
+ *   actions.
  * - `view_without_security_invoker`: a view reaches a tenant table
- *   at any depth without `security_invoker`. Object: the view.
+ *   or a shared table at any depth without `security_invoker`.
+ *   Object: the view.
  * - `materialized_view_over_tenant_table`: one reaches a tenant
  *   table at any depth. Object: it.
  * - `server_version_unsupported`: the server is older than
@@ -277,6 +387,8 @@ export type WallCheck =
   | 'login_can_become_privileged_role'
   | 'login_owns_or_is_member_of_owner'
   | 'login_can_truncate_tenant_table'
+  | 'login_can_truncate_shared_table'
+  | 'login_can_write_undeclared_table'
   | 'login_can_create_temporary_tables'
   | 'login_can_create_schema'
   | 'login_can_create_in_schema'
@@ -293,6 +405,11 @@ export type WallCheck =
   | 'foreign_key_without_tenant'
   | 'global_table_references_tenant_table'
   | 'global_table_inherited_by_tenant_table'
+  | 'shared_table_missing'
+  | 'shared_table_has_tenant'
+  | 'shared_table_not_ordinary'
+  | 'shared_table_policies_differ'
+  | 'foreign_key_acts_on_shared_change'
   | 'view_without_security_invoker'
   | 'materialized_view_over_tenant_table'
   | 'server_version_unsupported';
@@ -319,7 +436,9 @@ export interface WallGap {
 
 /**
  * Checks, from the catalog, that every tenant table is walled off
- * by tenant and that the login can't see past the wall or make a
+ * by tenant, that each table in `options.sharedTables` can be
+ * written only by the roles given for it, that the login can write
+ * to no other table, and that it can't see past the wall or make a
  * table, a temporary one included. Resolves when there is no gap;
  * rejects with `TenantWallError` naming every gap found, as
  * `WallCheck` lists them, when there is any.
@@ -342,25 +461,56 @@ export interface WallGap {
  *       to public
  *       using (tenant_id = current_setting('app.tenant_id')::uuid);
  *
- * and the login owns nothing, holds no `TRUNCATE` on a tenant
- * table and no `CREATE` on the database or on any schema, and
- * `TEMPORARY` on the database has been revoked from `PUBLIC`.
+ * and the login owns nothing, holds no `TRUNCATE`, nothing but
+ * `SELECT` on tables with no `tenant_id`, and no `CREATE` on the
+ * database or on any schema, and `TEMPORARY` on the database has
+ * been revoked from `PUBLIC`. A table with no `tenant_id` that the
+ * service writes to has to be in `sharedTables`, with the policies
+ * `SharedTable` gives.
  *
  * @spec(partly: "framework-runtime:requirements.tenancy.unguarded-table-refused")
  * @spec(partly: "framework-runtime:requirements.tenancy.privileged-login-refused")
  * @spec(partly: "framework-runtime:requirements.tenancy.one-tenant-per-operation")
+ * @spec(partly: "framework-runtime:requirements.tenancy.shared-by-every-tenant")
  * The rest is the caller's: running it before serving, on the
- * database and login the service's transactions use, and refusing
- * to start when it rejects.
+ * database and login the service's transactions use, naming every
+ * shared table and its roles as the service declares them, and
+ * refusing to start when it rejects. Keeping who changed a shared
+ * row, and what it held, isn't checked here. Nor is making a
+ * change fail when it names no tenant: these policies don't read
+ * `app.tenant_id`, so that is for whatever keeps the row's
+ * history.
  *
  * Function bodies, `SECURITY DEFINER` functions and rules aren't
  * checked: they get round the forced policy only when a superuser
  * or a `BYPASSRLS` role owns them and the author chose definer
  * rights, unlike a view, which runs as its owner by default.
  *
+ * @throws {InvalidSharedTableError} `options.sharedTables` isn't as
+ *   `TenantWallOptions` says. Nothing is sent.
  * @throws {TenantWallError} There is at least one gap.
  */
-export declare function assertTenantWall(sql: Sql): Promise<void>;
+export declare function assertTenantWall(
+  sql: Sql,
+  options?: TenantWallOptions,
+): Promise<void>;
+
+/**
+ * Rejected by `assertTenantWall`, before anything is sent, when a
+ * shared table can't be checked as given: a schema, name or role is
+ * empty or not a string, `insert`, `update` or `delete` is missing
+ * or not a list (or, for `insert`, `'everyone'`), a role has a
+ * comma or is in a list twice, or a table is given twice,
+ * once the default schema is filled in. The message names the
+ * table and the field.
+ *
+ * @spec(partly: "framework-runtime:requirements.tenancy.shared-by-every-tenant")
+ * Declaring the tables is the caller's.
+ */
+export declare class InvalidSharedTableError extends Error {
+  constructor(message: string);
+  readonly name: 'InvalidSharedTableError';
+}
 
 /**
  * Rejected by `assertTenantWall` when the wall has a gap. Its
@@ -370,6 +520,7 @@ export declare function assertTenantWall(sql: Sql): Promise<void>;
  *
  * @spec(partly: "framework-runtime:requirements.tenancy.unguarded-table-refused")
  * @spec(partly: "framework-runtime:requirements.tenancy.privileged-login-refused")
+ * @spec(partly: "framework-runtime:requirements.tenancy.shared-by-every-tenant")
  * Refusing to start, and showing the message, is the caller's.
  */
 export declare class TenantWallError extends Error {

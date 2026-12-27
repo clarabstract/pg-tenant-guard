@@ -13,6 +13,11 @@ components:
       - refusing work that ends its transaction or resets its tenant
       - refusing work that leaves a temporary table or cursor behind
       - the check that every tenant table is walled off by tenant
+      - the check that a table declared as read by every tenant has no
+        tenant and has row-level security forced on it, is changed
+        only by the roles declared for it, and
+        neither links to a tenant's table nor removes a tenant's rows
+        with its own
       - the check that the service's login can't see past the wall or
         make a table, a temporary one included
     does-not:
@@ -23,6 +28,7 @@ components:
     requirements:
       - requirements.tenancy.one-tenant-per-operation
       - requirements.tenancy.unguarded-table-refused
+      - requirements.tenancy.shared-by-every-tenant
       - requirements.tenancy.privileged-login-refused
       - requirements.tenancy.caller-in-transaction
       - requirements.transactions.reads-cannot-write
@@ -39,9 +45,19 @@ connections:
       - open a transaction for one tenant, user and role
       - ask for a read-only one
       - check the tenant tables and the login at startup
+      - say which tables every tenant reads, and which roles may add
+        to, change or remove what is in each
     contract-owner: components.pg-tenant-guard
   guard-uses-postgres:
     from: components.pg-tenant-guard
     to: components.postgres
     uses: [transactions, row-level security, the catalog]
     contract-owner: components.postgres
+  setup-follows-login-rules:
+    from: components.service-deployment-setup
+    to: components.pg-tenant-guard
+    uses:
+      - what the startup wall check refuses in a service's login,
+        which the setup's login must pass as well as meeting the
+        setup's own rules
+    contract-owner: components.pg-tenant-guard

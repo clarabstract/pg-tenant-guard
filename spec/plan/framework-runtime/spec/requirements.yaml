@@ -19,6 +19,19 @@ tenancy:
     row-level security. Every operation would then see every
     tenant's rows, and nothing would show it. The refusal says which
     login and why.
+  shared-by-every-tenant: >
+    A service can declare an entity that every tenant reads. Its
+    spec says which roles may add to it and which may change or
+    remove what is there, and nobody else can, whatever a handler's
+    SQL says. Such a record belongs to no tenant. Who added or
+    changed one, and what it held after, is kept with the tenant it
+    was done from, and is seen by nobody outside it. A change made
+    straight in the database says which tenant it is for, or fails.
+    A tenant's own record can link to a shared one, never the other
+    way round, and removing a shared one never changes a tenant's. A
+    table without a tenant that isn't declared this way stays
+    read-only to the service. A service whose tables don't match
+    what its specs declare refuses to start.
   unguarded-table-refused: >
     A table that holds tenants' rows isn't served unless the wall is
     really on it. A service author's slip, such as a policy that was
