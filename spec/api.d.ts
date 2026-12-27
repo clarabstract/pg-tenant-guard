@@ -308,6 +308,11 @@ export interface TenantWallOptions {
  *   without `security_invoker`, which writes with its owner's
  *   rights. Object: the table or view. Detail: the rights and the
  *   roles.
+ * - `login_can_write_all_tables`: one of its roles is
+ *   `pg_write_all_data`, Postgres's built-in role that may insert,
+ *   update and delete in every table without a grant on any.
+ *   Reported whether or not there is an undeclared table. Object:
+ *   `pg_write_all_data`.
  * - `login_can_create_temporary_tables`: one of its roles holds
  *   `TEMPORARY` on the current database. Object: the database.
  *   Detail: the roles.
@@ -389,6 +394,7 @@ export type WallCheck =
   | 'login_can_truncate_tenant_table'
   | 'login_can_truncate_shared_table'
   | 'login_can_write_undeclared_table'
+  | 'login_can_write_all_tables'
   | 'login_can_create_temporary_tables'
   | 'login_can_create_schema'
   | 'login_can_create_in_schema'
@@ -461,10 +467,11 @@ export interface WallGap {
  *       to public
  *       using (tenant_id = current_setting('app.tenant_id')::uuid);
  *
- * and the login owns nothing, holds no `TRUNCATE`, nothing but
- * `SELECT` on tables with no `tenant_id`, and no `CREATE` on the
- * database or on any schema, and `TEMPORARY` on the database has
- * been revoked from `PUBLIC`. A table with no `tenant_id` that the
+ * and the login owns nothing, isn't a member of
+ * `pg_write_all_data`, holds no `TRUNCATE`, nothing but `SELECT`
+ * on tables with no `tenant_id`, and no `CREATE` on the database or
+ * on any schema, and `TEMPORARY` on the database has been revoked
+ * from `PUBLIC`. A table with no `tenant_id` that the
  * service writes to has to be in `sharedTables`, with the policies
  * `SharedTable` gives.
  *
