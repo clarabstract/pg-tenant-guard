@@ -76,6 +76,7 @@ assertTenantWall:
     - src/wall-gaps.ts
     - src/tenant-transaction.ts
   date: 2026-12-26
+  added: a login that is a member of pg_write_all_data is refused (Clara, asked whether to, 2026-12-27, "Yes pg write all data")
 TenantWallError:
   origin: specialist
   specialist: security
