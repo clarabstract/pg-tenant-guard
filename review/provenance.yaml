@@ -99,3 +99,22 @@ InvalidSharedTableError:
     - spec/api.d.ts
     - src/tenant-transaction.ts:69-72
   date: 2026-12-26
+finding:tenantless-direct-change-not-handed-on:
+  origin: specialist
+  specialist: security
+  decision: upheld; keep the policies, and say that failing a change that names no tenant is for whatever keeps the row's history
+  why: a tenant test in the policies wouldn't hold a superuser or BYPASSRLS role, which is who makes changes straight in the database; a trigger does
+  checked:
+    - spec/api.d.ts
+    - framework-runtime:requirements.tenancy.shared-by-every-tenant
+  date: 2026-12-26
+  of: c_KiGT6iyRtx92IW
+finding:owner-cannot-fill-table-with-empty-list:
+  origin: specialist
+  specialist: security
+  decision: upheld; tell the migration author to unforce, change and force again in one transaction, and that a table left unforced stops the start
+  why: without it the likely workaround is a stray policy or a table left unforced; the lock hides the table while it is unforced
+  checked:
+    - spec/api.d.ts
+  date: 2026-12-26
+  of: OciOGl4U1CqvYHie
