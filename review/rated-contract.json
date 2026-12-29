@@ -1,0 +1,12 @@
+{
+  "names": [
+    "SETTINGS",
+    "tenantTransaction",
+    "InvalidTenantScopeError",
+    "TenantTransactionError",
+    "assertTenantWall",
+    "InvalidSharedTableError",
+    "TenantWallError"
+  ],
+  "gone": null
+}
