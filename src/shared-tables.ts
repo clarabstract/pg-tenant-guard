@@ -8,13 +8,15 @@ export interface SharedTable {
   readonly schema?: string;
   /** The table's exact name, unquoted. */
   readonly name: string;
-  /** Who may add rows. `'everyone'` is any caller of any tenant, with roles or none. */
-  readonly insert: readonly string[] | 'everyone';
-  /** Who may change rows. */
+  /** Who may add rows. `'everyone'` is any caller of any tenant, with roles or none. `'triggers'` is nobody directly: only a trigger adds rows. */
+  readonly insert: Allowed;
+  /** Who may change rows. Empty when `insert` is `'triggers'`. */
   readonly update: readonly string[];
-  /** Who may remove rows. */
+  /** Who may remove rows. Empty when `insert` is `'triggers'`. */
   readonly delete: readonly string[];
 }
+
+type Allowed = readonly string[] | 'everyone' | 'triggers';
 
 /** What `assertTenantWall` is told about the service's tables. */
 export interface TenantWallOptions {
@@ -35,7 +37,7 @@ export type CheckedSharedTable = Required<SharedTable>;
 
 function checkedRoles(value: unknown, field: string, table: string): string[] {
   if (!Array.isArray(value)) {
-    const wanted = field === 'insert' ? "a list of roles or 'everyone'" : 'a list of roles';
+    const wanted = field === 'insert' ? "a list of roles, 'everyone' or 'triggers'" : 'a list of roles';
     throw new InvalidSharedTableError(`Shared table ${table}: ${field} must be ${wanted}`);
   }
   const roles = new Set<string>();
@@ -66,13 +68,19 @@ export function checkedSharedTables(tables: unknown): CheckedSharedTable[] {
     const table = `${JSON.stringify(schema)}.${JSON.stringify(name)}`;
     if (seen.has(table)) throw new InvalidSharedTableError(`Shared table ${table}: this schema and name are given twice`);
     seen.add(table);
-    return {
+    const checked: CheckedSharedTable = {
       schema,
       name,
-      insert: insert === 'everyone' ? insert : checkedRoles(insert, 'insert', table),
+      insert: insert === 'everyone' || insert === 'triggers' ? insert : checkedRoles(insert, 'insert', table),
       update: checkedRoles(update, 'update', table),
       delete: checkedRoles(remove, 'delete', table),
     };
+    for (const field of ['update', 'delete'] as const) {
+      if (insert === 'triggers' && checked[field].length > 0) {
+        throw new InvalidSharedTableError(`Shared table ${table}: ${field} must be an empty list when insert is 'triggers'`);
+      }
+    }
+    return checked;
   });
 }
 
@@ -83,6 +91,8 @@ export interface CatalogPolicy {
   readonly command: 'all' | 'select' | 'insert' | 'update' | 'delete';
   /** Whether it applies to `PUBLIC`. */
   readonly everyone: boolean;
+  /** Whether it applies to the table's owner and to nobody else. */
+  readonly owner: boolean;
   /** The names of the roles it applies to, for people. */
   readonly to: readonly string[];
   readonly using: string | null;
@@ -94,18 +104,24 @@ export interface CatalogPolicy {
 const ROLE_TEST = /^\(string_to_array\(current_setting\('app\.roles'::text\), ','::text\) && ARRAY\[('(?:[^']|'')*'::text(?:, '(?:[^']|'')*'::text)*)\]\)$/;
 const ROLE_LITERAL = /'((?:[^']|'')*)'::text/g;
 
+// The same for the test that a trigger is running. A function or operator of the same name in another schema is
+// printed with its schema.
+const TRIGGER_TEST = '(pg_trigger_depth() > 0)';
+
 /** Whether `expression` lets in exactly the callers `allowed` does. */
-function allows(expression: string | null, allowed: readonly string[] | 'everyone'): boolean {
+function allows(expression: string | null, allowed: Allowed): boolean {
   if (expression === null) return false;
   if (allowed === 'everyone') return expression === 'true';
+  if (allowed === 'triggers') return expression === TRIGGER_TEST;
   const list = ROLE_TEST.exec(expression)?.[1];
   if (list === undefined) return false;
   const roles = Array.from(list.matchAll(ROLE_LITERAL), (literal) => literal[1]!.replaceAll("''", "'"));
   return roles.length === allowed.length && allowed.every((role) => roles.includes(role));
 }
 
-function describeAllowed(allowed: readonly string[] | 'everyone'): string {
+function describeAllowed(allowed: Allowed): string {
   if (allowed === 'everyone') return 'true';
+  if (allowed === 'triggers') return 'pg_trigger_depth() > 0';
   const roles = allowed.map((role) => `'${role.replaceAll("'", "''")}'`).join(', ');
   return `string_to_array(current_setting('app.roles'), ',') && array[${roles}]`;
 }
@@ -140,6 +156,11 @@ export function policyDifference(table: CheckedSharedTable, policies: readonly C
     );
     if (found >= 0) unexpected.splice(found, 1);
     else differences.push(`missing: for ${command} ${command === 'insert' ? 'with check' : 'using'} (${describeAllowed(allowed)})`);
+  }
+  if (table.insert === 'triggers') {
+    // With row-level security forced, the owner needs a policy to remove rows. The table may have it.
+    const own = unexpected.findIndex((p) => p.permissive && p.command === 'delete' && p.owner && p.using === 'true' && p.check === null);
+    if (own >= 0) unexpected.splice(own, 1);
   }
   differences.push(...unexpected.map((p) => `should not be there: ${describePolicy(p)}`));
   return differences.length === 0 ? null : differences.join('; ');

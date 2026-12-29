@@ -21,6 +21,10 @@ describe('assertTenantWall: shared tables that cannot be checked as given', () =
     ['another word than everyone', [{ ...good, insert: 'anyone' }], /genre.*insert/],
     ['everyone for update', [{ ...good, update: 'everyone' }], /genre.*update/],
     ['everyone for delete', [{ ...good, delete: 'everyone' }], /genre.*delete/],
+    ['triggers for update', [{ ...good, update: 'triggers' }], /genre.*update/],
+    ['triggers for delete', [{ ...good, delete: 'triggers' }], /genre.*delete/],
+    ['triggers for insert, with roles that may update', [{ ...good, insert: 'triggers' }], /genre.*update.*empty/],
+    ['triggers for insert, with roles that may delete', [{ ...good, insert: 'triggers', update: [], delete: ['A'] }], /genre.*delete.*empty/],
     ['an empty role', [{ ...good, insert: [''] }], /genre.*insert/],
     ['a role that is not a string', [{ ...good, update: [7] }], /genre.*update/],
     ['a role with a comma', [{ ...good, delete: ['A,B'] }], /genre.*delete.*comma/],
@@ -45,7 +49,7 @@ describe('policyDifference', () => {
   const test = (...roles: string[]) =>
     `(string_to_array(current_setting('app.roles'::text), ','::text) && ARRAY[${roles.map((r) => `'${r.replaceAll("'", "''")}'::text`).join(', ')}])`;
   const policy = (over: Partial<CatalogPolicy>): CatalogPolicy => ({
-    name: 'p', permissive: true, command: 'select', everyone: true, to: ['PUBLIC'], using: null, check: null, ...over,
+    name: 'p', permissive: true, command: 'select', everyone: true, owner: false, to: ['PUBLIC'], using: null, check: null, ...over,
   });
   const read = policy({ name: 'read', using: 'true' });
   const table = (insert: readonly string[] | 'everyone'): CheckedSharedTable => ({ schema: 'public', name: 'genre', insert, update: [], delete: [] });

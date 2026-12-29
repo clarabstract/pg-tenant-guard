@@ -11,7 +11,7 @@
 Confines a Postgres transaction to one tenant, user and set of roles,
 read-only on request, and checks at startup that every tenant table is
 walled off by row-level security, that a table every tenant shares can be
-written only by the roles declared for it, and that the login can't see past
+written only by the roles or triggers declared for it, and that the login can't see past
 the wall, write to any other table or make one. It takes a [postgres.js](https://github.com/porsager/postgres)
 pool and names nothing above it.
 
@@ -154,9 +154,10 @@ await assertTenantWall(sql, {
 ```
 
 `schema` defaults to `'public'`; names are exact and unquoted. `insert` may be
-`'everyone'` instead of a list. A declaration that isn't valid (an empty name
+`'everyone'` instead of a list, or `'triggers'` ([below](#a-table-only-triggers-add-to)).
+A declaration that isn't valid (an empty name
 or role, a role with a comma or listed twice, a table given twice, a missing
-list) is refused with `InvalidSharedTableError` before anything is sent.
+list, or a role to update or delete beside `'triggers'`) is refused with `InvalidSharedTableError` before anything is sent.
 
 A shared table needs row-level security enabled and forced, and exactly these
 policies, under any names, permissive and to `PUBLIC`:
@@ -187,8 +188,34 @@ changes no row and raises nothing, so check the roles before running the work.
 An `INSERT ... ON CONFLICT DO UPDATE` or a `MERGE` that meets a row the caller
 may not change fails with `42501`.
 The table's owner is held too: a migration that fills the table sets
-`app.roles` first, or, for a command whose list is empty, turns `FORCE` off
-and on again in the same transaction.
+`app.roles` first, or, for a command whose list is empty and for an insert into
+a table only triggers add to, turns `FORCE` off and on again in the same
+transaction.
+
+#### A table only triggers add to
+
+A history of shared rows, for example, is written by triggers, with the rights
+of the login whose statement fired them. So the login has to hold `INSERT` on
+the table, but must not add a row itself. Declare it with `'triggers'`:
+
+```ts
+{ schema: 'history', name: 'genre_change', insert: 'triggers', update: [], delete: [] }
+```
+
+Its policies are then exactly these. The last is optional: it lets the owner
+remove rows while row-level security is forced.
+
+```sql
+create policy anyone_reads on history.genre_change for select using (true);
+create policy triggers_add on history.genre_change for insert
+  with check (pg_trigger_depth() > 0);
+create policy owner_removes on history.genre_change for delete
+  to <the table's owner> using (true);
+```
+
+Which triggers add to it, and whether they add what they should, isn't
+checked. Nor is whether the login could make a trigger of its own, which takes
+the `TRIGGER` right on a table and a trigger function it may run.
 
 ### The login
 

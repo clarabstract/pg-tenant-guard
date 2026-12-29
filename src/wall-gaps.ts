@@ -447,6 +447,7 @@ problem (check_name, object, detail) as (
                      'permissive', p.polpermissive,
                      'command', case p.polcmd when '*' then 'all' when 'r' then 'select' when 'a' then 'insert' when 'w' then 'update' when 'd' then 'delete' end,
                      'everyone', p.polroles = '{0}',
+                     'owner', p.polroles = array[t.relowner],
                      'to', array(select case when pr.oid = 0 then 'PUBLIC' else pg_catalog.pg_get_userbyid(pr.oid)::text end
                                  from pg_catalog.unnest(p.polroles) pr(oid) order by 1),
                      'using', pg_catalog.pg_get_expr(p.polqual, p.polrelid),
@@ -510,8 +511,8 @@ export class TenantWallError extends Error {
 /**
  * Checks, from the catalog, that every tenant table is walled off by tenant,
  * that each table in `options.sharedTables` can be written only by the roles
- * given for it, that the login can write to no other table, and that it can't
- * see past the wall or make a table, a temporary one included. Resolves when
+ * or triggers given for it, that the login can write to no other table, and
+ * that it can't see past the wall or make a table, a temporary one included. Resolves when
  * there is no gap; rejects with `TenantWallError` naming every gap found.
  *
  * It runs every check in one read-only transaction on one connection of

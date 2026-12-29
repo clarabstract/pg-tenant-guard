@@ -192,7 +192,8 @@ export declare class TenantTransactionError extends Error {
  * the caller's roles, `app.roles`.
  *
  * `assertTenantWall` asks for exactly these policies on it, under
- * any names, all permissive and to `PUBLIC`, and no other:
+ * any names, all permissive and to `PUBLIC`, and no other but the
+ * one a table of `'triggers'` may have, below:
  *
  *     create policy <name> on <table> for select using (true);
  *     create policy <name> on <table> for insert
@@ -208,11 +209,29 @@ export declare class TenantTransactionError extends Error {
  *   `string_to_array(current_setting('app.roles'), ',')
  *   && array['EDITOR', 'ADMIN']`;
  * - for `'everyone'`, which only `insert` takes: `true`;
+ * - for `'triggers'`, which only `insert` takes:
+ *   `pg_trigger_depth() > 0`, with the function and `>`
+ *   Postgres's own;
  * - for an empty list there is no policy for that command, so
  *   nobody the policies hold can run it.
  *
  * The update policy may also have a `WITH CHECK`, if it's the same
  * as its `USING`.
+ *
+ * A table whose `insert` is `'triggers'` has empty lists for
+ * `update` and `delete`, and may have one more policy, permissive
+ * and to the table's owner alone, so that its owner can remove rows
+ * while row-level security is forced:
+ *
+ *     create policy <name> on <table> for delete to <owner>
+ *       using (true);
+ *
+ * A statement the login sends then adds a row only from inside a
+ * trigger, and changes or removes none. Which triggers add to the
+ * table, whether they add what they should, and whether the login
+ * could make a trigger (the `TRIGGER` right on a table, with a
+ * trigger function it may run) aren't checked: whoever declares the
+ * table answers for them.
  *
  * With those in place, for a caller with none of the roles, an insert
  * fails with Postgres's 42501, while an `UPDATE` or a `DELETE`
@@ -225,10 +244,11 @@ export declare class TenantTransactionError extends Error {
  * handler's SQL, is wrong. The table's owner is held too, unless it
  * is a superuser or has `BYPASSRLS`, so a migration that fills the
  * table sets `app.roles` in its transaction first. For a command
- * whose list is empty that isn't enough: the migration runs `alter
- * table ... no force row level security`, makes the change and forces
- * it again, all in one transaction. Left unforced, the table stops
- * the start as `rls_not_forced`.
+ * whose list is empty, or an insert into a table of `'triggers'`,
+ * which fails with 42501 for its owner too, that isn't enough: the
+ * migration runs `alter table ... no force row level security`,
+ * makes the change and forces it again, all in one transaction.
+ * Left unforced, the table stops the start as `rls_not_forced`.
  */
 export interface SharedTable {
   /** The table's schema, by its exact name. Default `'public'`. */
@@ -238,11 +258,14 @@ export interface SharedTable {
   /**
    * Who may add rows. `'everyone'` is any caller of any tenant,
    * with roles or none: every tenant reads what any of them adds.
+   * `'triggers'` is nobody directly: only a trigger adds rows, with
+   * the rights of the login whose statement fired it, as a history
+   * of shared rows does.
    */
-  readonly insert: readonly string[] | 'everyone';
-  /** Who may change rows. */
+  readonly insert: readonly string[] | 'everyone' | 'triggers';
+  /** Who may change rows. Empty when `insert` is `'triggers'`. */
   readonly update: readonly string[];
-  /** Who may remove rows. */
+  /** Who may remove rows. Empty when `insert` is `'triggers'`. */
   readonly delete: readonly string[];
 }
 
@@ -443,7 +466,8 @@ export interface WallGap {
 /**
  * Checks, from the catalog, that every tenant table is walled off
  * by tenant, that each table in `options.sharedTables` can be
- * written only by the roles given for it, that the login can write
+ * written only by the roles or triggers given for it, that the
+ * login can write
  * to no other table, and that it can't see past the wall or make a
  * table, a temporary one included. Resolves when there is no gap;
  * rejects with `TenantWallError` naming every gap found, as
@@ -483,10 +507,7 @@ export interface WallGap {
  * database and login the service's transactions use, naming every
  * shared table and its roles as the service declares them, and
  * refusing to start when it rejects. Keeping who changed a shared
- * row, and what it held, isn't checked here. Nor is making a
- * change fail when it names no tenant: these policies don't read
- * `app.tenant_id`, so that is for whatever keeps the row's
- * history.
+ * row, and what it held, isn't checked here.
  *
  * Function bodies, `SECURITY DEFINER` functions and rules aren't
  * checked: they get round the forced policy only when a superuser
@@ -506,8 +527,9 @@ export declare function assertTenantWall(
  * Rejected by `assertTenantWall`, before anything is sent, when a
  * shared table can't be checked as given: a schema, name or role is
  * empty or not a string, `insert`, `update` or `delete` is missing
- * or not a list (or, for `insert`, `'everyone'`), a role has a
- * comma or is in a list twice, or a table is given twice,
+ * or not a list (or, for `insert`, `'everyone'` or `'triggers'`),
+ * `update` or `delete` isn't empty beside `'triggers'`, a role has
+ * a comma or is in a list twice, or a table is given twice,
  * once the default schema is filled in. The message names the
  * table and the field.
  *
