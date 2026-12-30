@@ -4,10 +4,10 @@
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import net from 'node:net';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, rmSync } from 'node:fs';
 import postgres from 'postgres';
 import { loadExternalConfig, quoteIdent, likePrefix, type Endpoint, type ExternalConfig } from './external.ts';
 
@@ -65,8 +65,7 @@ interface ClusterInfo {
   dataDir: string;
 }
 
-type Child = { pid?: number; once(event: 'exit', fn: () => void): void };
-let running: { pg: { stop(): Promise<void>; process?: Child }; info: ClusterInfo; pgCtl: string } | undefined;
+let running: { pg: { process: { pid?: number } | undefined }; info: ClusterInfo; pgCtl: string } | undefined;
 
 async function freePort(): Promise<number> {
   const server = net.createServer();
@@ -159,22 +158,27 @@ export async function startCluster(): Promise<ClusterInfo | undefined> {
   return info;
 }
 
-/** Stops the cluster with the bundled pg_ctl (embedded-postgres' own stop() is taskkill /f). */
+/**
+ * Stops the cluster with the bundled pg_ctl (embedded-postgres' own stop() is taskkill /f).
+ * Nothing about that cluster is awaited: with `--test-force-exit` Node doesn't
+ * wait for a teardown, and whatever is still to come after an `await` never
+ * happens. So don't use that option in external mode, whose clean-up does wait.
+ */
 export async function stopCluster(): Promise<void> {
   if (EXTERNAL) return stopExternal(EXTERNAL);
   if (!running) return;
   const { pg, info, pgCtl } = running;
   running = undefined;
-  const child = pg.process;
-  const exited = child ? new Promise<void>((resolve) => child.once('exit', resolve)) : Promise.resolve();
-  const result = await run(pgCtl, ['stop', '-D', info.dataDir, '-m', 'fast', '-w', '-t', '30']);
-  if (result.code !== 0) {
-    console.error(`pg_ctl stop failed (${result.code}): ${result.out}`);
-    await pg.stop();
+  const result = spawnSync(pgCtl, ['stop', '-D', info.dataDir, '-m', 'fast', '-w', '-t', '30'], { encoding: 'utf8', windowsHide: true });
+  if (result.status !== 0) {
+    console.error(`pg_ctl stop failed (${result.status}): ${result.error ?? result.stdout + result.stderr}`);
+    const pid = pg.process?.pid;
+    if (pid !== undefined) spawnSync('taskkill', ['/pid', String(pid), '/f', '/t'], { windowsHide: true });
   }
-  await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 10_000))]);
-  await fs.rm(info.dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-  await fs.rm(INFO_FILE, { force: true });
+  // It would run taskkill on this process ID as Node exits, and another program may have the ID by then.
+  pg.process = undefined;
+  rmSync(info.dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  rmSync(INFO_FILE, { force: true });
 }
 
 function adminSql(config: ExternalConfig, database = config.admin.database): postgres.Sql {
